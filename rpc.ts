@@ -11,22 +11,25 @@ const metadata = z.array(z.object({
 
 export const materialsRpc = defineRpcContract({
   listFiles: {
-    input: z.object({ threadId: z.string().min(1) }),
+    input: z.object({ threadId: z.string().min(1) }).strict(),
     output: z.object({
       files: z.array(z.object({ path: z.string(), name: z.string() })),
       root: z.string(),
       truncated: z.boolean(),
     }),
+    tags: ({ threadId }) => [`thread-files:${threadId}`],
   },
   fileMetadata: {
-    input: z.object({ threadId: z.string().min(1), paths: filePaths }),
+    input: z.object({ threadId: z.string().min(1), paths: filePaths }).strict(),
     output: metadata,
+    tags: ({ threadId }) => [`thread-metadata:${threadId}`],
   },
 });
 
 export const materialsHostRpc = defineRpcContract({
   statFiles: {
-    input: z.object({ root: z.string().min(1), paths: filePaths }),
+    experimental_retryable: true,
+    input: z.object({ root: z.string().min(1), paths: filePaths }).strict(),
     output: metadata,
   },
 });

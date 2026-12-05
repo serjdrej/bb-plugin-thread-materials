@@ -1,10 +1,13 @@
 import remarkGfm from "remark-gfm";
 import remarkParse from "remark-parse";
 import { unified } from "unified";
-import { isServicePath, relativeFilePath } from "./paths.js";
+import { isServicePath, isWindowsRoot, relativeFilePath } from "./paths.js";
 
 export const imageFormats = new Set(["apng", "avif", "bmp", "gif", "ico", "jpeg", "jpg", "png", "svg", "webp"]);
-export const extension = (name: string) => name.includes(".") ? name.split(".").at(-1)!.toLowerCase() : "";
+export const extension = (name: string) => {
+  const dot = name.lastIndexOf(".");
+  return dot > 0 ? name.slice(dot + 1).toLowerCase() : "";
+};
 export const storageImageUrl = (threadId: string, path: string) =>
   "/api/v1/threads/" + encodeURIComponent(threadId) + "/thread-storage/files/" + path.split("/").map(encodeURIComponent).join("/");
 
@@ -19,36 +22,277 @@ export interface ThreadLink extends MessageOrigin {
   title: string;
 }
 
+export interface AggregatedThreadLink extends ThreadLink {
+  count: number;
+}
+
+export interface HistoryCursor {
+  anchorId: string;
+  anchorSeq: number;
+}
+
+export interface HistoryState {
+  messages: ThreadMessage[];
+  cursor: HistoryCursor | null;
+}
+
+export function sameCursor(a: HistoryCursor | null, b: HistoryCursor | null): boolean {
+  return a !== null && b !== null && a.anchorId === b.anchorId && a.anchorSeq === b.anchorSeq;
+}
+
+export function historySeqBounds(messages: readonly ThreadMessage[]): { min: number; max: number } | null {
+  if (!messages.length) return null;
+  let min = Infinity;
+  let max = -Infinity;
+  for (const message of messages) {
+    if (message.seq < min) min = message.seq;
+    if (message.seq > max) max = message.seq;
+  }
+  return { min, max };
+}
+
+export function prependOlderPage(current: HistoryState, older: HistoryState, requestedCursor: HistoryCursor): HistoryState {
+  const merged = new Map<number, ThreadMessage>();
+  for (const message of older.messages) merged.set(message.seq, message);
+  for (const message of current.messages) merged.set(message.seq, message);
+  const cursor = sameCursor(older.cursor, requestedCursor) ? null : older.cursor;
+  return { messages: [...merged.values()], cursor };
+}
+
+export function mergeHistoryPage(prev: HistoryState | null, page: HistoryState): HistoryState {
+  if (!prev || !prev.messages.length) return page;
+  if (!page.messages.length) return prev;
+  const prevBounds = historySeqBounds(prev.messages)!;
+  const pageBounds = historySeqBounds(page.messages)!;
+  if (prevBounds.max < pageBounds.min) return page;
+  return {
+    messages: [...prev.messages.filter(message => message.seq < pageBounds.min), ...page.messages],
+    cursor: prev.cursor,
+  };
+}
+
+export async function readHeadHistory(
+  fetchPage: (cursor: HistoryCursor | null) => Promise<HistoryState>,
+  prev: HistoryState | null,
+  replace: boolean,
+  signal?: AbortSignal,
+  maxBridgePages = 10,
+): Promise<HistoryState> {
+  let head = await fetchPage(null);
+  if (signal?.aborted || replace || !prev?.messages.length) return head;
+  const prevMax = historySeqBounds(prev.messages)!.max;
+  let steps = 0;
+  while (head.cursor && steps < maxBridgePages) {
+    const bounds = historySeqBounds(head.messages);
+    if (bounds && bounds.min <= prevMax) break;
+    const cursor = head.cursor;
+    const older = await fetchPage(cursor);
+    if (signal?.aborted) return head;
+    head = prependOlderPage(head, older, cursor);
+    steps += 1;
+  }
+  return head;
+}
+
 interface ConversationAttachments {
+  imageUrls?: string[];
+  localFileDetails?: { path: string }[];
   localImagePaths: string[];
   localFilePaths: string[];
+}
+
+interface MessageMention {
+  resource?: {
+    kind?: string;
+    path?: string;
+    source?: string;
+  };
 }
 
 interface HistoryRow {
   kind: string;
   threadId: string;
+  turnId?: string | null;
   role?: "user" | "assistant";
   initiator?: string;
   messageSeq?: number;
   text?: string;
   createdAt: number;
   attachments?: ConversationAttachments | null;
+  mentions?: MessageMention[] | null;
+  workKind?: string;
+  path?: string | null;
+  cmd?: string | null;
+  command?: string;
+  change?: { path?: string; movePath?: string | null } | null;
+  activityIntents?: readonly { type?: string; path?: string | null }[] | null;
+  toolArgs?: unknown;
+  payload?: unknown;
   children?: HistoryRow[] | null;
+  childRows?: HistoryRow[] | null;
 }
 
 export interface ThreadMessage extends MessageOrigin {
   content: MarkdownNode;
   attachments: ConversationAttachments | null;
+  storageMentionPaths?: string[];
+  workWriteRefs?: string[];
+  workReadRefs?: string[];
+}
+
+function collectJsonStrings(value: unknown, output: string[], depth = 0): void {
+  if (depth > 4 || output.length >= 64 || value == null) return;
+  if (typeof value === "string") {
+    if (value.length > 0 && value.length <= 4096) output.push(value);
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) collectJsonStrings(item, output, depth + 1);
+    return;
+  }
+  if (typeof value === "object") {
+    for (const entry of Object.values(value as Record<string, unknown>)) {
+      collectJsonStrings(entry, output, depth + 1);
+    }
+  }
+}
+
+function extractWorkRefs(row: HistoryRow): { write: string[]; read: string[] } {
+  const write: string[] = [];
+  const read: string[] = [];
+  switch (row.workKind) {
+    case "file-change":
+      if (row.change?.path) write.push(row.change.path);
+      if (row.change?.movePath) write.push(row.change.movePath);
+      break;
+    case "image-generation":
+      if (row.path) write.push(row.path);
+      break;
+    case "command":
+      if (row.command) write.push(row.command);
+      for (const intent of row.activityIntents ?? []) {
+        if (intent.path) read.push(intent.path);
+      }
+      break;
+    case "tool":
+      collectJsonStrings(row.toolArgs, write);
+      break;
+    case "extension":
+      collectJsonStrings(row.payload, write);
+      break;
+    case "file-read":
+      if (row.path) read.push(row.path);
+      if (row.cmd) read.push(row.cmd);
+      break;
+    case "image-view":
+      if (row.path) read.push(row.path);
+      break;
+  }
+  return { write, read };
+}
+
+function flattenHistoryRows(rows: HistoryRow[], threadId: string, inheritedTurnId: string | null = null): { row: HistoryRow; turnId: string | null }[] {
+  const flat: { row: HistoryRow; turnId: string | null }[] = [];
+  for (const row of rows) {
+    if (row.threadId !== threadId) continue;
+    const turnId = row.turnId ?? inheritedTurnId;
+    if (row.kind === "turn") {
+      flat.push(...flattenHistoryRows(row.children ?? [], threadId, turnId));
+      continue;
+    }
+    flat.push({ row, turnId });
+    if (row.kind === "work" && row.childRows?.length) {
+      flat.push(...flattenHistoryRows(row.childRows, threadId, turnId));
+    }
+  }
+  return flat;
 }
 
 export function threadMessages(rows: HistoryRow[], threadId: string): ThreadMessage[] {
-  return rows.flatMap(row => {
-    if (row.threadId !== threadId) return [];
-    if (row.kind === "turn") return threadMessages(row.children ?? [], threadId);
-    if (row.kind !== "conversation" || row.messageSeq === undefined || row.text === undefined) return [];
-    if (row.role !== "assistant" && !(row.role === "user" && row.initiator === "user")) return [];
-    return [{ seq: row.messageSeq, date: row.createdAt, role: row.role, content: markdown.parse(row.text), attachments: row.attachments ?? null }];
-  });
+  const flat = flattenHistoryRows(rows, threadId);
+  const messages: ThreadMessage[] = [];
+  const messageAtFlatIndex = new Map<number, { message: ThreadMessage; turnId: string | null }>();
+  const turnMessages = new Map<string, { index: number; message: ThreadMessage }[]>();
+
+  for (let index = 0; index < flat.length; index += 1) {
+    const { row, turnId } = flat[index]!;
+    if (row.kind !== "conversation" || row.messageSeq === undefined || row.text === undefined) continue;
+    if (row.role !== "assistant" && !(row.role === "user" && (row.initiator === "user" || row.initiator === undefined))) continue;
+    const storageMentionPaths: string[] = [];
+    for (const mention of row.mentions ?? []) {
+      const resource = mention.resource;
+      if (resource?.path && ((resource.kind === "path" && resource.source === "thread-storage") || resource.kind === "attachment")) {
+        storageMentionPaths.push(resource.path);
+      }
+    }
+    const message: ThreadMessage = {
+      seq: row.messageSeq,
+      date: row.createdAt,
+      role: row.role,
+      content: markdown.parse(row.text),
+      attachments: row.attachments ?? null,
+      ...(storageMentionPaths.length ? { storageMentionPaths } : {}),
+    };
+    messages.push(message);
+    messageAtFlatIndex.set(index, { message, turnId });
+    if (turnId) {
+      const list = turnMessages.get(turnId) ?? [];
+      list.push({ index, message });
+      turnMessages.set(turnId, list);
+    }
+  }
+
+  for (let index = 0; index < flat.length; index += 1) {
+    const { row, turnId } = flat[index]!;
+    if (row.kind !== "work") continue;
+    const refs = extractWorkRefs(row);
+    if (!refs.write.length && !refs.read.length) continue;
+    let target: ThreadMessage | undefined;
+    if (turnId) {
+      const candidates = turnMessages.get(turnId);
+      if (!candidates?.length) continue;
+      target = candidates.find(item => item.index > index && item.message.role === "assistant")?.message;
+      if (!target) {
+        for (let i = candidates.length - 1; i >= 0; i -= 1) {
+          if (candidates[i]!.message.role === "assistant") {
+            target = candidates[i]!.message;
+            break;
+          }
+        }
+      }
+      if (!target) {
+        for (let i = candidates.length - 1; i >= 0; i -= 1) {
+          if (candidates[i]!.index < index) {
+            target = candidates[i]!.message;
+            break;
+          }
+        }
+      }
+      target ??= candidates[0]?.message;
+    } else {
+      for (let cursor = index + 1; cursor < flat.length; cursor += 1) {
+        const candidate = messageAtFlatIndex.get(cursor);
+        if (candidate && candidate.turnId === null && candidate.message.role === "assistant") {
+          target = candidate.message;
+          break;
+        }
+      }
+      if (!target) {
+        for (let cursor = index - 1; cursor >= 0; cursor -= 1) {
+          const candidate = messageAtFlatIndex.get(cursor);
+          if (candidate && candidate.turnId === null) {
+            target = candidate.message;
+            break;
+          }
+        }
+      }
+    }
+    if (!target) continue;
+    if (refs.write.length) (target.workWriteRefs ??= []).push(...refs.write);
+    if (refs.read.length) (target.workReadRefs ??= []).push(...refs.read);
+  }
+
+  return messages;
 }
 
 const markdown = unified().use(remarkParse).use(remarkGfm);
@@ -94,6 +338,29 @@ export function messageLinks(message: ThreadMessage): ThreadLink[] {
   return [...links.values()];
 }
 
+export function threadLinks(messages: readonly ThreadMessage[]): AggregatedThreadLink[] {
+  const byUrl = new Map<string, AggregatedThreadLink>();
+  for (const message of messages) {
+    for (const link of messageLinks(message)) {
+      const existing = byUrl.get(link.url);
+      if (!existing) {
+        byUrl.set(link.url, { ...link, count: 1 });
+        continue;
+      }
+      const newer = link.seq >= existing.seq;
+      const preferredTitle = newer
+        ? (link.title !== link.url ? link.title : existing.title)
+        : (existing.title !== existing.url ? existing.title : link.title);
+      byUrl.set(link.url, {
+        ...(newer ? link : existing),
+        title: preferredTitle,
+        count: existing.count + 1,
+      });
+    }
+  }
+  return [...byUrl.values()];
+}
+
 function linkDefinitions(tree: MarkdownNode): Map<string, string> {
   const definitions = new Map<string, string>();
   visit(tree, node => {
@@ -117,6 +384,41 @@ export interface ThreadCommand extends MessageOrigin {
   index: number;
 }
 
+function hasLineContinuation(line: string, style: "posix" | "ps" | "cmd"): boolean {
+  if (style === "ps") return /`[ \t]*$/u.test(line);
+  if (style === "cmd") return /\^[ \t]*$/u.test(line);
+  return /(?:^|[^\\])(?:\\\\)*\\[ \t]*$/u.test(line);
+}
+
+function extractShellCommands(value: string, language: string, transcript: boolean): string {
+  const lines = value.split("\n");
+  const firstLine = lines.find(line => line.trim()) ?? "";
+  if (!transcript && !shellPrompt.test(firstLine)) return value;
+  const extracted: string[] = [];
+  let continuing = false;
+  let style: "posix" | "ps" | "cmd" =
+    language === "powershell" || language === "pwsh" || language === "ps1" ? "ps"
+      : language === "cmd" || language === "bat" || language === "batch" ? "cmd"
+      : "posix";
+  for (const line of lines) {
+    if (continuing) {
+      const nextLine = transcript ? line.replace(/^[ \t]*>{1,2}[ \t]?/u, "") : line;
+      extracted.push(nextLine);
+      continuing = hasLineContinuation(nextLine, style);
+      continue;
+    }
+    const match = shellPrompt.exec(line);
+    if (!match) continue;
+    const prefix = match[0].trimStart();
+    if (/^ps/iu.test(prefix)) style = "ps";
+    else if (/^[a-z]:/iu.test(prefix)) style = "cmd";
+    const stripped = line.slice(match[0].length);
+    extracted.push(stripped);
+    continuing = hasLineContinuation(stripped, style);
+  }
+  return extracted.join("\n");
+}
+
 export function messageCommands(message: ThreadMessage): ThreadCommand[] {
   if (message.role !== "assistant") return [];
   const commands: ThreadCommand[] = [];
@@ -126,24 +428,25 @@ export function messageCommands(message: ThreadMessage): ThreadCommand[] {
     const language = node.lang.toLowerCase();
     const transcript = transcriptLanguages.has(language);
     if (!transcript && !shellLanguages.has(language)) return;
-    const lines = node.value.split("\n");
-    const firstLine = lines.find(line => line.trim()) ?? "";
-    const code = transcript || shellPrompt.test(firstLine)
-      ? lines.filter(line => shellPrompt.test(line)).map(line => line.replace(shellPrompt, "")).join("\n")
-      : node.value;
+    const code = extractShellCommands(node.value, language, transcript);
     if (code.trim()) commands.push({ seq: message.seq, date: message.date, role: message.role, code, language, index: commands.length });
   });
   return commands;
 }
 
+const mentionTokens = /"([^"\n]+)"|'([^'\n]+)'|«([^»\n]+)»|\$\{(?:env:)?BB_THREAD_STORAGE\}[\\/][^\s()[\]{}<>"'«»`|,;=]+|[^\s()[\]{}<>"'«»`|,;=]+/giu;
+
 export function storageOrigins(
-  messages: ThreadMessage[], files: Set<string>, storageRoot: string, threadId: string,
+  messages: ThreadMessage[], files: Set<string>, storageRoot: string, threadId: string, appOrigin?: string,
 ): Map<string, MessageOrigin> {
   const origins = new Map<string, MessageOrigin>();
   if (!files.size) return origins;
   const root = storagePrefix(storageRoot);
-  const caseInsensitive = /^[a-z]:\/|^\/\//iu.test(root);
-  const key = (path: string) => caseInsensitive ? path.toLowerCase() : path;
+  const tildeRoot = root.replace(/^\/(?:Users|home)\/[^/]+\//u, "~/");
+  const hasTildeRoot = tildeRoot !== root;
+  const windows = isWindowsRoot(storageRoot);
+  const caseInsensitive = windows;
+  const key = (path: string) => pathKey(path, caseInsensitive);
   const knownPaths = new Map<string, string>();
   const byName = new Map<string, string | null>();
   for (const path of files) {
@@ -152,48 +455,93 @@ export function storageOrigins(
     byName.set(name, byName.has(name) ? null : path);
   }
   const fileRoute = storageImageUrl(threadId, "");
+  const allowedOrigin = appOrigin ?? (typeof globalThis.location?.origin === "string" ? globalThis.location.origin : "");
   const storageVariable = /^(?:\$(?:env:)?BB_THREAD_STORAGE|\$\{(?:env:)?BB_THREAD_STORAGE\}|%BB_THREAD_STORAGE%)\//iu;
 
-  function resolveMention(source: string, kind: "attachment" | "link" | "code" | "text"): string | undefined {
-    let candidate = source;
-    if (kind === "link") {
+  function resolveMention(source: string, kind: "attachment" | "link" | "code" | "text" | "work"): string | undefined {
+    let candidate = kind === "attachment" ? source : source.trim();
+    if (!candidate) return undefined;
+    if (/^https?:\/\//iu.test(candidate)) {
       try {
-        candidate = decodeURIComponent(candidate).replace(/^file:\/\/(?=\/)/iu, "")
+        const parsed = new URL(candidate);
+        if (!allowedOrigin || parsed.origin !== allowedOrigin || !parsed.pathname.startsWith(fileRoute)) {
+          return undefined;
+        }
+        candidate = parsed.pathname;
+      } catch {
+        return undefined;
+      }
+    }
+    let fromFileRoute = false;
+    if (candidate.startsWith(fileRoute)) {
+      const stripped = candidate.slice(fileRoute.length).replace(/[?#].*$/u, "");
+      try {
+        candidate = decodeURIComponent(stripped);
+        fromFileRoute = true;
+      } catch {
+        return undefined;
+      }
+    } else if (kind === "link" || /^file:\/\//iu.test(candidate)) {
+      const stripped = candidate.replace(/[?#].*$/u, "");
+      try {
+        candidate = decodeURIComponent(stripped).replace(/^file:\/\/(?:localhost)?(?=\/)/iu, "")
           .replace(/^\/(?=[a-z]:[\\/])/iu, "");
       } catch {
         return undefined;
       }
     }
     candidate = candidate.replaceAll("\\", "/");
-    const rootRelative = candidate.startsWith(fileRoute) ? candidate.slice(fileRoute.length)
-      : root && key(candidate).startsWith(key(root)) ? candidate.slice(root.length) : undefined;
+    const rootRelative = fromFileRoute ? candidate
+      : root && key(candidate).startsWith(key(root)) ? candidate.slice(root.length)
+      : hasTildeRoot && key(candidate).startsWith(key(tildeRoot)) ? candidate.slice(tildeRoot.length)
+      : undefined;
     const explicitPath = rootRelative ?? (storageVariable.test(candidate) ? candidate.replace(storageVariable, "") : undefined);
     const relative = explicitPath ?? candidate.replace(/^\.\//u, "");
     const found = lookup(relative);
     if (found) return found;
     if (kind === "attachment") return undefined;
-    return lookup(relative.replace(/(?:#L\d+(?:C\d+)?(?:(?:-L?)\d+)?|:\d+(?::\d+)?)$/u, "")) ??
+    const withoutLine = relative.replace(/(?:#L\d+(?:C\d+)?(?:(?:-L?)\d+)?|:\d+(?::\d+)?)$/u, "");
+    return lookup(withoutLine) ??
+      lookup(relative.replace(/[?#].*$/u, "")) ??
       (kind === "text" ? lookup(relative.replace(/[.!?:]+$/u, "")) : undefined);
 
     function lookup(value: string): string | undefined {
-      const path = relativeFilePath(value);
+      const path = relativeFilePath(value, { windows });
       if (!path) return undefined;
       if (explicitPath !== undefined || candidate.startsWith("./") || path.includes("/") || kind === "attachment") {
         return knownPaths.get(key(path));
       }
-      if (kind === "text" && !extension(path)) return undefined;
+      if ((kind === "text" || kind === "work") && !extension(path)) return undefined;
       return byName.get(key(path)) ?? undefined;
     }
   }
 
+  function scanTokens(text: string, record: (path: string | undefined) => void, quotedKind: "code" | "work" = "code"): void {
+    for (const match of text.matchAll(mentionTokens)) {
+      const quoted = match[1] ?? match[2] ?? match[3];
+      record(resolveMention(quoted ?? match[0], quoted !== undefined ? quotedKind : "text"));
+    }
+  }
+
   for (const message of messages) {
-    const { attachments } = message;
-    const { seq, date, role } = message;
+    const { attachments, seq, date, role } = message;
     const record = (path: string | undefined) => {
-      if (path && (origins.get(path)?.seq ?? -1) < seq) origins.set(path, { seq, date, role });
+      if (!path) return;
+      const prev = origins.get(path);
+      if (!prev || seq > prev.seq) {
+        origins.set(path, { seq, date, role });
+      }
     };
-    for (const source of [...(attachments?.localFilePaths ?? []), ...(attachments?.localImagePaths ?? [])]) {
+    for (const source of [
+      ...(attachments?.localFilePaths ?? []),
+      ...(attachments?.localImagePaths ?? []),
+      ...(attachments?.localFileDetails ?? []).map(item => item.path),
+      ...(message.storageMentionPaths ?? []),
+    ]) {
       record(resolveMention(source, "attachment"));
+    }
+    for (const url of attachments?.imageUrls ?? []) {
+      record(resolveMention(url, "link"));
     }
     const definitions = linkDefinitions(message.content);
     visit(message.content, node => {
@@ -204,14 +552,19 @@ export function storageOrigins(
         return false;
       }
       if (node.type === "inlineCode" && node.value) {
-        record(resolveMention(node.value, "code"));
+        const direct = resolveMention(node.value, "code");
+        if (direct) record(direct);
+        else scanTokens(node.value, record);
       }
-      if (node.type === "text" && node.value) {
-        for (const match of node.value.matchAll(/"([^"\n]+)"|«([^»\n]+)»|[^\s()[\]{}<>"«»`|,;]+/gu)) {
-          record(resolveMention(match[1] ?? match[2] ?? match[0], match[1] || match[2] ? "code" : "text"));
-        }
+      if ((node.type === "code" || node.type === "html" || node.type === "text") && node.value) {
+        scanTokens(node.value, record);
       }
     });
+    for (const ref of [...(message.workWriteRefs ?? []), ...(message.workReadRefs ?? [])]) {
+      const direct = resolveMention(ref, "work");
+      if (direct) record(direct);
+      else scanTokens(ref, record, "work");
+    }
   }
   return origins;
 }
@@ -220,9 +573,35 @@ function storagePrefix(root: string): string {
   return root ? root.replaceAll("\\", "/").replace(/\/$/u, "") + "/" : "";
 }
 
-function relativeToRoot(path: string, root: string): string {
+const windowsUncPattern = /^[\\/]{2}([^\\/]+)[\\/]+([^\\/]+)(?:[\\/]+|$)/u;
+
+function isValidAbsoluteHostPath(source: string): boolean {
+  const normalized = source.replaceAll("\\", "/");
+  if (windowsUncPattern.test(source)) {
+    const parts = normalized.replace(/^\/+/u, "").split("/");
+    return parts.length >= 3 && parts.every(part => !!part && part !== "." && part !== ".." && !/[\u0000-\u001f]/u.test(part));
+  }
+  if (/^[a-z]:\//iu.test(normalized) || /^\/(?!\/)/u.test(normalized)) {
+    const hostPath = normalized.replace(/^\/+/u, "");
+    return !hostPath.split("/").some(part => !part || part === "." || part === ".." || /[\u0000-\u001f]/u.test(part));
+  }
+  return false;
+}
+
+function encodeHostFilePath(absolutePath: string): string {
+  const root = windowsUncPattern.test(absolutePath) ? "\\\\" : "";
+  return absolutePath.replace(/\\/gu, "/").replace(/^\/+/u, root).split("/").map(encodeURIComponent).join("/");
+}
+
+function pathKey(path: string, caseInsensitive: boolean): string {
+  return caseInsensitive ? path.toLowerCase() : path;
+}
+
+function relativeToRoot(path: string, root: string, caseInsensitive: boolean): string {
   const normalized = path.replaceAll("\\", "/");
-  return normalized.startsWith(root) ? normalized.slice(root.length) : normalized;
+  return root && pathKey(normalized, caseInsensitive).startsWith(pathKey(root, caseInsensitive))
+    ? normalized.slice(root.length)
+    : normalized;
 }
 
 export interface AttachmentImage extends MessageOrigin {
@@ -237,21 +616,22 @@ export function attachmentImages(
   const projectPrefix = projectId && "/api/v1/projects/" + encodeURIComponent(projectId) + "/attachments/content?path=";
   const hostPrefix = "/api/v1/threads/" + encodeURIComponent(threadId) + "/host-files/";
   const root = storagePrefix(storageRoot);
+  const windows = isWindowsRoot(storageRoot);
+  const caseInsensitive = windows;
+  const knownStoragePaths = caseInsensitive ? new Set([...storagePaths].map(path => path.toLowerCase())) : storagePaths;
   for (const message of messages) {
     const { attachments } = message;
     const paths = [...(attachments?.localImagePaths ?? []),
-      ...(attachments?.localFilePaths ?? []).filter(path => imageFormats.has(extension(path)))];
+      ...(attachments?.localFilePaths ?? []).filter(path => imageFormats.has(extension(path.replaceAll("\\", "/").split("/").at(-1)!)))];
     for (const source of paths) {
       if (isServicePath(source)) continue;
       const normalized = source.replaceAll("\\", "/");
-      const storagePath = relativeFilePath(relativeToRoot(source, root));
-      if (storagePath && storagePaths.has(storagePath)) continue;
-      const path = relativeFilePath(normalized);
-      const hostPath = normalized.replace(/^\/+/u, "");
-      const isAbsolute = /^[a-z]:\/|^\/(?!\/)/iu.test(normalized) &&
-        !hostPath.split("/").some(part => !part || part === "." || part === ".." || part.includes("\u0000"));
-      const url = path && projectPrefix ? projectPrefix + encodeURIComponent(path)
-        : isAbsolute ? hostPrefix + hostPath.split("/").map(encodeURIComponent).join("/") : null;
+      const storagePath = relativeFilePath(relativeToRoot(source, root, caseInsensitive), { windows });
+      if (storagePath && knownStoragePaths.has(pathKey(storagePath, caseInsensitive))) continue;
+      const isAbsolute = isValidAbsoluteHostPath(source);
+      const relPath = !isAbsolute ? relativeFilePath(normalized, { windows }) : null;
+      const url = relPath && projectPrefix ? projectPrefix + encodeURIComponent(relPath)
+        : isAbsolute ? hostPrefix + encodeHostFilePath(source) : null;
       if (!url) continue;
       const old = images.get(url);
       if (!old || message.seq > old.seq) {
