@@ -1,46 +1,59 @@
 import {
   useCallback, useEffect, useId, useMemo, useRef, useState,
-  type ComponentType, type KeyboardEvent, type ReactElement, type ReactNode,
+  type ComponentType, type KeyboardEvent, type MouseEvent, type ReactElement, type ReactNode,
 } from "react";
 import * as ContextMenu from "@radix-ui/react-context-menu";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
+import * as Popover from "@radix-ui/react-popover";
+import * as Select from "@radix-ui/react-select";
 import { toast } from "sonner";
 import {
   experimental_copyToClipboard,
   experimental_Icon as Icon,
   experimental_ImageLightbox as ImageLightbox,
+  experimental_matchesShortcutKey,
   experimental_saveFile,
+  experimental_searchPickerOptions,
   experimental_showErrorToast,
+  experimental_SourceCode as SourceCode,
   experimental_useCanOpenFileExternally,
+  experimental_usePanelTabs,
   experimental_usePluginId,
   experimental_useRpcQuery,
   experimental_useTabVisible,
-  experimental_useThread,
   UrlLink,
   useBbNavigate,
   useComposers,
+  useRpc,
   useSdk,
   type ExperimentalLiveFileTarget,
   type ExperimentalThreadTabProps,
 } from "@get-bb/plugin-sdk/app";
 import {
-  attachmentImages, extension, imageFormats, mergeHistoryPage, messageCommands, prependOlderPage,
-  readHeadHistory, storageImageUrl, storageOrigins, threadLinks, threadMessages,
-  type AggregatedThreadLink, type AttachmentImage, type HistoryCursor, type HistoryState,
-  type MessageOrigin, type ThreadCommand,
-} from "./materials.js";
-import { materialsRpc } from "./rpc.js";
+  consumeMaterialsTarget, useMaterialsTarget, type MaterialsView,
+} from "./materials-target.js";
+import { extension, imageFormats, isWindowsRoot, storageImageUrl } from "./paths.js";
+import {
+  materialsRpc,
+  type CommandShell, type RpcAttachmentImage, type RpcFileOrigin, type RpcMessageOrigin,
+  type RpcThreadCommand, type RpcThreadLink,
+} from "./rpc.js";
 
 const tabs = [
   { id: "files", label: "Files", empty: "No files in thread storage yet" },
   { id: "images", label: "Images", empty: "No images yet" },
-  { id: "links", label: "Links", empty: "No links in the loaded messages" },
-  { id: "commands", label: "Commands", empty: "No commands in the loaded agent replies" },
+  { id: "links", label: "Links", empty: "No links in the indexed messages" },
+  { id: "commands", label: "Commands", empty: "No commands in the indexed agent replies" },
 ] as const;
-type View = typeof tabs[number]["id"];
+type View = MaterialsView;
 type Sort = "name" | "newest" | "oldest" | "largest";
+type ImageSourceFilter = "all" | "storage" | "attachment";
+type RoleFilter = "all" | "user" | "assistant";
+type ShellFilter = "all" | CommandShell;
+
 const validSorts = new Set<Sort>(["name", "newest", "oldest", "largest"]);
 const defaultSorts: Record<View, Sort> = { files: "name", images: "newest", links: "newest", commands: "newest" };
+const ALL_VALUE = "__all__";
 const NO_EXTENSION_VALUE = "__no_extension__";
 
 interface FileEntry {
@@ -64,9 +77,14 @@ interface MenuItemProps {
 interface MenuPrimitives {
   Item: ComponentType<MenuItemProps>;
   Separator: ComponentType<{ className?: string }>;
+  close: () => void;
+}
+interface SelectOption {
+  value: string;
+  label: string;
+  disabled?: boolean;
 }
 
-type Sdk = ReturnType<typeof useSdk>;
 const names = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
 const dateLabel = new Intl.DateTimeFormat(undefined, { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
 const wholeBytes = new Intl.NumberFormat(undefined, { maximumFractionDigits: 0 });
@@ -91,9 +109,25 @@ function formatOptionValue(ext: string): string {
 }
 
 function decodeFormatValue(value: string): string | null {
-  if (!value) return null;
+  if (!value || value === ALL_VALUE) return null;
   if (value === NO_EXTENSION_VALUE) return "";
   return value.startsWith("ext:") ? value.slice(4) : null;
+}
+
+function linkHost(url: string): string {
+  try {
+    return new URL(url).hostname.replace(/^www\./iu, "");
+  } catch {
+    return "";
+  }
+}
+
+function commandFileExt(language: string, shell: CommandShell): string {
+  if (shell === "powershell") return "ps1";
+  if (shell === "cmd") return "bat";
+  if (language === "fish") return "fish";
+  if (language === "zsh") return "zsh";
+  return "sh";
 }
 
 function prefsStorageKey(pluginId: string): string {
@@ -131,18 +165,14 @@ function writePrefs(pluginId: string, prefs: SavedPrefs): void {
   }
 }
 
-async function readHistory(sdk: Sdk, threadId: string, signal: AbortSignal, cursor: HistoryCursor | null = null): Promise<HistoryState> {
-  const page = await sdk.threads.timeline({
-    threadId, signal, segmentLimit: "20", includeNestedRows: "true", deferContent: "false",
-    ...(cursor ? { beforeAnchorId: cursor.anchorId, beforeAnchorSeq: String(cursor.anchorSeq) } : {}),
-  });
-  return { messages: threadMessages(page.rows, threadId), cursor: page.timelinePage.olderCursor };
-}
-
 function sizeLabel(bytes: number): string {
   const index = Math.min(Math.max(Math.floor(Math.log(bytes || 1) / Math.log(1024)), 0), 3);
   const formatter = index === 0 ? wholeBytes : fractionalBytes;
   return formatter.format(bytes / 1024 ** index) + " " + ["B", "KB", "MB", "GB"][index];
+}
+
+function isUnmodifiedPrimaryClick(event: MouseEvent): boolean {
+  return event.button === 0 && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey;
 }
 
 function ImageGlyph() {
@@ -163,12 +193,76 @@ function FileTypeIcon({ ext }: { ext: string }) {
   return <Icon name="File" />;
 }
 
-function OriginLink({ threadId, origin }: { threadId: string; origin: MessageOrigin }) {
+function NativeSelect({ label, value, options, onValueChange, title }: {
+  label: string;
+  value: string;
+  options: readonly SelectOption[];
+  onValueChange: (value: string) => void;
+  title?: string;
+}) {
+  const pluginId = experimental_usePluginId();
+  return <Select.Root value={value} onValueChange={onValueChange}>
+    <Select.Trigger className="tm-select-trigger" aria-label={label} title={title}>
+      <Select.Value />
+      <Select.Icon className="tm-select-chevron"><Icon name="ChevronDown" /></Select.Icon>
+    </Select.Trigger>
+    <Select.Portal>
+      <Select.Content className="tm-select-content" position="popper" sideOffset={4} collisionPadding={8}
+        data-bb-portaled-overlay="" data-bb-plugin-root="" data-bb-plugin={pluginId}>
+        <Select.Viewport className="tm-select-viewport">
+          {options.map(option => (
+            <Select.Item key={option.value} value={option.value} disabled={option.disabled} className="tm-select-item">
+              <Select.ItemText>{option.label}</Select.ItemText>
+              <Select.ItemIndicator className="tm-select-check"><Icon name="Check" /></Select.ItemIndicator>
+            </Select.Item>
+          ))}
+        </Select.Viewport>
+      </Select.Content>
+    </Select.Portal>
+  </Select.Root>;
+}
+
+function GoToMessageMenuItem({ menu, threadId, seq }: {
+  menu: MenuPrimitives;
+  threadId: string;
+  seq: number;
+}) {
   const navigate = useBbNavigate();
-  return <a className="tm-origin" href={navigate.experimental_threadHref(threadId, { messageSeq: origin.seq })}
-    title={dateLabel.format(origin.date)}>
-    Go to message
-  </a>;
+  const { Item, close } = menu;
+  return <Item asChild>
+    <a
+      className="tm-menu-link"
+      href={navigate.experimental_threadHref(threadId, { messageSeq: seq })}
+      onClick={event => {
+        close();
+        if (isUnmodifiedPrimaryClick(event)) {
+          event.preventDefault();
+          navigate.toThread(threadId, { messageSeq: seq });
+        }
+      }}
+    >
+      Go to message
+    </a>
+  </Item>;
+}
+
+function InsertTextInChatItem({ Item, threadId, text, label = "Insert in chat" }: {
+  Item: ComponentType<MenuItemProps>;
+  threadId: string;
+  text: string;
+  label?: string;
+}) {
+  const composers = useComposers();
+  const composer = composers.find(item => item.scope.kind === "thread" && item.scope.threadId === threadId);
+  if (!composer) return null;
+  return <Item onSelect={() => {
+    try {
+      composer.insert([text], { at: "cursor" });
+    } catch {
+      composer.insert([text], { at: "end" });
+    }
+    composer.focus();
+  }}>{label}</Item>;
 }
 
 function OpenExternallyItem({ Item, target, fileName }: {
@@ -222,7 +316,7 @@ interface FileActionSpec {
 }
 
 function FileActionItems({ menu, spec }: { menu: MenuPrimitives; spec: FileActionSpec }) {
-  const { Item, Separator } = menu;
+  const { Item, Separator, close } = menu;
   const { copyImageUrl, copyPath } = spec;
   return <>
     <Item onSelect={spec.preview}>{spec.previewLabel}</Item>
@@ -235,6 +329,7 @@ function FileActionItems({ menu, spec }: { menu: MenuPrimitives; spec: FileActio
         download={spec.file.name}
         onClick={event => {
           event.preventDefault();
+          close();
           void experimental_saveFile({ fileName: spec.file.name, url: spec.downloadUrl });
         }}
       >
@@ -262,37 +357,47 @@ function FileActionItems({ menu, spec }: { menu: MenuPrimitives; spec: FileActio
   </>;
 }
 
-const contextMenuPrimitives: MenuPrimitives = {
-  Item: ContextMenu.Item,
-  Separator: ContextMenu.Separator,
-};
-const dropdownMenuPrimitives: MenuPrimitives = {
-  Item: DropdownMenu.Item,
-  Separator: DropdownMenu.Separator,
-};
-
-function FileContextMenu({ children, spec }: { children: ReactElement; spec: FileActionSpec }) {
+function ItemContextMenu({ children, renderItems }: {
+  children: ReactElement;
+  renderItems: (menu: MenuPrimitives) => ReactNode;
+}) {
   const pluginId = experimental_usePluginId();
-  return <ContextMenu.Root>
+  const [open, setOpen] = useState(false);
+  const menu = useMemo<MenuPrimitives>(() => ({
+    Item: ContextMenu.Item,
+    Separator: ContextMenu.Separator,
+    close: () => setOpen(false),
+  }), []);
+  return <ContextMenu.Root open={open} onOpenChange={setOpen}>
     <ContextMenu.Trigger asChild>{children}</ContextMenu.Trigger>
     <ContextMenu.Portal>
       <ContextMenu.Content className="tm-file-menu" collisionPadding={8}
         data-bb-portaled-overlay="" data-bb-plugin-root=""
         data-bb-plugin={pluginId}>
-        <FileActionItems menu={contextMenuPrimitives} spec={spec} />
+        {renderItems(menu)}
       </ContextMenu.Content>
     </ContextMenu.Portal>
   </ContextMenu.Root>;
 }
 
-function FileActionsButton({ spec, alwaysVisible }: { spec: FileActionSpec; alwaysVisible?: boolean }) {
+function ItemActionsButton({ label, renderItems, alwaysVisible }: {
+  label: string;
+  renderItems: (menu: MenuPrimitives) => ReactNode;
+  alwaysVisible?: boolean;
+}) {
   const pluginId = experimental_usePluginId();
-  return <DropdownMenu.Root>
+  const [open, setOpen] = useState(false);
+  const menu = useMemo<MenuPrimitives>(() => ({
+    Item: DropdownMenu.Item,
+    Separator: DropdownMenu.Separator,
+    close: () => setOpen(false),
+  }), []);
+  return <DropdownMenu.Root open={open} onOpenChange={setOpen}>
     <DropdownMenu.Trigger asChild>
       <button
         type="button"
         className={alwaysVisible ? "tm-menu-btn tm-menu-btn-visible" : "tm-menu-btn"}
-        aria-label={"Actions for " + spec.file.name}
+        aria-label={label}
         title="More actions"
       >
         <Icon name="MoreHorizontal" />
@@ -302,69 +407,75 @@ function FileActionsButton({ spec, alwaysVisible }: { spec: FileActionSpec; alwa
       <DropdownMenu.Content className="tm-file-menu" align="end" sideOffset={4} collisionPadding={8}
         data-bb-portaled-overlay="" data-bb-plugin-root=""
         data-bb-plugin={pluginId}>
-        <FileActionItems menu={dropdownMenuPrimitives} spec={spec} />
+        {renderItems(menu)}
       </DropdownMenu.Content>
     </DropdownMenu.Portal>
   </DropdownMenu.Root>;
 }
 
-function LinkCard({ link, threadId }: { link: AggregatedThreadLink; threadId: string }) {
-  const composers = useComposers();
-  const composer = composers.find(item => item.scope.kind === "thread" && item.scope.threadId === threadId);
-  const showUrl = link.title !== link.url;
-
-  function insertLink() {
-    if (!composer) return;
-    const text = showUrl ? `[${link.title}](${link.url}) ` : `${link.url} `;
-    try {
-      composer.insert([text], { at: "cursor" });
-    } catch {
-      composer.insert([text], { at: "end" });
-    }
-    composer.focus();
-  }
-
-  return <article className="tm-link">
-    <Icon name="Link" />
-    <div>
-      <div className="tm-link-head">
-        <UrlLink className="tm-url tm-truncate" href={link.url} title={link.title}>{link.title}</UrlLink>
-        {link.count > 1 && <span className="tm-pill" title={`Mentioned in ${link.count} messages`}>×{link.count}</span>}
-      </div>
-      {showUrl && <span className="tm-subtle tm-truncate" title={link.url}>{link.url}</span>}
-      <div className="tm-byline">
-        <span className="tm-subtle">{link.role === "user" ? "You" : "Agent"} · {dateLabel.format(link.date)}</span>
-        <OriginLink threadId={threadId} origin={link} />
-        <span className="tm-link-actions">
-          <button
-            type="button"
-            className="tm-icon-btn"
-            aria-label={"Copy URL " + link.url}
-            title="Copy URL"
-            onClick={() => void experimental_copyToClipboard({ text: link.url }).then(ok => {
-              if (ok) toast.success("URL copied");
-              else toast.error("Couldn't copy URL");
-            })}
-          >
-            <Icon name="Copy" />
-          </button>
-          {composer && <button
-            type="button"
-            className="tm-icon-btn"
-            aria-label={"Insert link " + link.title + " in chat"}
-            title="Insert in chat"
-            onClick={insertLink}
-          >
-            <Icon name="MessageSquarePlus" />
-          </button>}
-        </span>
-      </div>
-    </div>
-  </article>;
+function FileContextMenu({ children, spec }: { children: ReactElement; spec: FileActionSpec }) {
+  return <ItemContextMenu renderItems={menu => <FileActionItems menu={menu} spec={spec} />}>
+    {children}
+  </ItemContextMenu>;
 }
 
-function CommandCard({ command, threadId }: { command: ThreadCommand; threadId: string }) {
+function FileActionsButton({ spec, alwaysVisible }: { spec: FileActionSpec; alwaysVisible?: boolean }) {
+  return <ItemActionsButton
+    label={"Actions for " + spec.file.name}
+    alwaysVisible={alwaysVisible}
+    renderItems={menu => <FileActionItems menu={menu} spec={spec} />}
+  />;
+}
+
+function LinkActionItems({ menu, link, threadId }: {
+  menu: MenuPrimitives;
+  link: RpcThreadLink;
+  threadId: string;
+}) {
+  const { Item, Separator, close } = menu;
+  const showUrl = link.title !== link.url;
+  const insertText = showUrl ? `[${link.title}](${link.url}) ` : `${link.url} `;
+  return <>
+    <Item asChild>
+      <UrlLink className="tm-menu-link" href={link.url} onClick={() => close()}>Open link</UrlLink>
+    </Item>
+    <Item onSelect={() => void experimental_copyToClipboard({ text: link.url }).then(ok => {
+      if (ok) toast.success("URL copied");
+      else toast.error("Couldn't copy URL");
+    })}>
+      Copy URL
+    </Item>
+    <InsertTextInChatItem Item={Item} threadId={threadId} text={insertText} />
+    <Separator className="tm-menu-sep" />
+    <GoToMessageMenuItem menu={menu} threadId={threadId} seq={link.seq} />
+  </>;
+}
+
+function LinkCard({ link, threadId }: { link: RpcThreadLink; threadId: string }) {
+  const showUrl = link.title !== link.url;
+  const renderItems = (menu: MenuPrimitives) => <LinkActionItems menu={menu} link={link} threadId={threadId} />;
+
+  return <ItemContextMenu renderItems={renderItems}>
+    <article className="tm-link">
+      <Icon name="Link" />
+      <div className="tm-link-body">
+        <div className="tm-link-head">
+          <UrlLink className="tm-url tm-truncate" data-tm-focusable="" href={link.url} title={link.title}>{link.title}</UrlLink>
+          {link.count > 1 && <span className="tm-pill" title={`Mentioned in ${link.count} messages`}>×{link.count}</span>}
+        </div>
+        {showUrl && <span className="tm-subtle tm-truncate" title={link.url}>{link.url}</span>}
+        <div className="tm-byline">
+          <span className="tm-subtle">{link.role === "user" ? "You" : "Agent"} · {dateLabel.format(link.date)}</span>
+        </div>
+      </div>
+      <ItemActionsButton label={"Actions for " + link.title} renderItems={renderItems} />
+    </article>
+  </ItemContextMenu>;
+}
+
+function CommandCard({ command, threadId }: { command: RpcThreadCommand; threadId: string }) {
   const [copied, setCopied] = useState(false);
+  const [highlighted, setHighlighted] = useState(false);
   const mountedRef = useRef(true);
   const timerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 
@@ -375,6 +486,10 @@ function CommandCard({ command, threadId }: { command: ThreadCommand; threadId: 
       clearTimeout(timerRef.current);
     };
   }, []);
+
+  const lines = useMemo(() => command.code.split("\n"), [command.code]);
+  const isLong = lines.length > 5;
+  const previewCode = isLong && !highlighted ? lines.slice(0, 5).join("\n") + "\n…" : command.code;
 
   async function copy() {
     const ok = await experimental_copyToClipboard({ text: command.code });
@@ -388,17 +503,54 @@ function CommandCard({ command, threadId }: { command: ThreadCommand; threadId: 
     }, 1500);
   }
 
-  return <article className="tm-command">
-    <div className="tm-byline">
-      <span className="tm-subtle">{command.language} · {dateLabel.format(command.date)}</span>
-      <OriginLink threadId={threadId} origin={command} />
-      <button type="button" className="tm-action tm-copy" onClick={() => void copy()}>
-        <Icon name={copied ? "Check" : "Copy"} />
-        <span>{copied ? "Copied" : "Copy"}</span>
-      </button>
-    </div>
-    <pre tabIndex={0} aria-label={`${command.language} command`}><code>{command.code}</code></pre>
-  </article>;
+  const fenceInsert = "```" + command.language + "\n" + command.code + "\n```\n";
+  const renderItems = (menu: MenuPrimitives) => {
+    const { Item, Separator } = menu;
+    return <>
+      <Item onSelect={() => void copy()}>Copy command</Item>
+      <Item onSelect={() => setHighlighted(prev => !prev)}>
+        {highlighted ? "Compact view" : "Syntax highlight"}
+      </Item>
+      <InsertTextInChatItem Item={Item} threadId={threadId} text={fenceInsert} />
+      <Separator className="tm-menu-sep" />
+      <GoToMessageMenuItem menu={menu} threadId={threadId} seq={command.seq} />
+    </>;
+  };
+
+  return <ItemContextMenu renderItems={renderItems}>
+    <article className="tm-command">
+      <div className="tm-byline">
+        <span className="tm-subtle">{command.language} · {dateLabel.format(command.date)}</span>
+        <div className="tm-command-actions">
+          {(isLong || highlighted) && <button
+            type="button"
+            className="tm-action tm-code-toggle"
+            aria-pressed={highlighted}
+            title={highlighted ? "Compact view" : "Expand with syntax highlighting"}
+            onClick={() => setHighlighted(prev => !prev)}
+          >
+            <Icon name="Code" />
+            <span>{highlighted ? "Compact" : `Expand (${lines.length})`}</span>
+          </button>}
+          <button type="button" className="tm-action" onClick={() => void copy()}>
+            <Icon name={copied ? "Check" : "Copy"} />
+            <span>{copied ? "Copied" : "Copy"}</span>
+          </button>
+          <ItemActionsButton label={`Actions for ${command.language} command`} renderItems={renderItems} />
+        </div>
+      </div>
+      {highlighted
+        ? <div className="tm-source-wrap">
+            <SourceCode
+              content={command.code}
+              path={`command.${commandFileExt(command.language, command.shell)}`}
+              overflow="wrap"
+              className="tm-source-code"
+            />
+          </div>
+        : <pre tabIndex={0} data-tm-focusable="" aria-label={`${command.language} command`}><code>{previewCode}</code></pre>}
+    </article>
+  </ItemContextMenu>;
 }
 
 function Thumbnail({ src }: { src: string }) {
@@ -408,51 +560,116 @@ function Thumbnail({ src }: { src: string }) {
   </div>;
 }
 
+function TabSkeleton({ view }: { view: View }) {
+  if (view === "images") {
+    return <div className="tm-skeleton tm-skeleton-gallery" role="status" aria-label="Loading">
+      {Array.from({ length: 4 }, (_, index) => <span key={index} className="tm-skeleton-card" aria-hidden="true" />)}
+    </div>;
+  }
+  if (view === "commands") {
+    return <div className="tm-skeleton" role="status" aria-label="Loading">
+      {Array.from({ length: 2 }, (_, index) => <span key={index} className="tm-skeleton-code" aria-hidden="true" />)}
+    </div>;
+  }
+  if (view === "links") {
+    return <div className="tm-skeleton" role="status" aria-label="Loading">
+      {Array.from({ length: 3 }, (_, index) => <span key={index} className="tm-skeleton-link" aria-hidden="true" />)}
+    </div>;
+  }
+  return <div className="tm-skeleton" role="status" aria-label="Loading">
+    {Array.from({ length: 5 }, (_, index) => <span key={index} className="tm-skeleton-row" aria-hidden="true" />)}
+  </div>;
+}
+
+function isEditableElement(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  if (target.isContentEditable) return true;
+  const tag = target.tagName;
+  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+}
+
+function isInteractiveOverlayOrCode(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  return Boolean(target.closest(
+    '[role="menu"], [role="menubar"], [role="listbox"], [role="combobox"], [role="dialog"], [aria-haspopup="menu"], [aria-haspopup="listbox"], [data-bb-portaled-overlay], .tm-source-wrap',
+  ));
+}
+
 function Materials({ threadId }: { threadId: string }) {
+  const rpc = useRpc<typeof materialsRpc>();
   const sdk = useSdk();
   const navigate = useBbNavigate();
   const pluginId = experimental_usePluginId();
   const visible = experimental_useTabVisible();
+  const panelTabs = experimental_usePanelTabs();
   const id = useId();
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const contentRef = useRef<HTMLDivElement | null>(null);
+  const mountedRef = useRef(true);
+  const visibleRef = useRef(visible);
+  visibleRef.current = visible;
+
   const initialPrefs = useMemo(() => readPrefs(pluginId), [pluginId]);
   const [view, setView] = useState<View>("files");
   const [queries, setQueries] = useState<Record<View, string>>({ files: "", images: "", links: "", commands: "" });
   const [sorts, setSorts] = useState<Record<View, Sort>>(initialPrefs.sorts);
   const [groupByFormat, setGroupByFormat] = useState(initialPrefs.groupByFormat);
-  const [format, setFormat] = useState("");
-  const [history, setHistory] = useState<HistoryState | null>(null);
-  const historyRef = useRef<HistoryState | null>(null);
-  historyRef.current = history;
-  const { thread } = experimental_useThread(threadId);
-  const projectId = thread?.projectId ?? null;
-  const [loadingHistory, setLoadingHistory] = useState(true);
-  const [historyError, setHistoryError] = useState(false);
-  const [olderError, setOlderError] = useState(false);
+  const [format, setFormat] = useState(ALL_VALUE);
+  const [imageSource, setImageSource] = useState<ImageSourceFilter>("all");
+  const [linkRole, setLinkRole] = useState<RoleFilter>("all");
+  const [linkDomain, setLinkDomain] = useState(ALL_VALUE);
+  const [shellFilter, setShellFilter] = useState<ShellFilter>("all");
+  const [messageSeqFilter, setMessageSeqFilter] = useState<number | null>(null);
   const [lightboxPath, setLightboxPath] = useState<string | null>(null);
-  const historyRequest = useRef<AbortController | null>(null);
-  const olderRequest = useRef<AbortController | null>(null);
-  const pendingRefreshRef = useRef<"none" | "merge" | "replace">("none");
-  const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-  const refreshDeadlineRef = useRef<number>(Infinity);
   const [loadingOlder, setLoadingOlder] = useState(false);
+  const [olderError, setOlderError] = useState(false);
   const [findingOrigin, setFindingOrigin] = useState(false);
   const [originStatus, setOriginStatus] = useState("");
+  const originRequestIdRef = useRef(0);
+  const originAbortRef = useRef<AbortController | null>(null);
+  const [manualRefreshCount, setManualRefreshCount] = useState(0);
+  const [openedByMaterials, setOpenedByMaterials] = useState<ReadonlySet<string>>(() => new Set());
+  const [skeletonReady, setSkeletonReady] = useState(false);
+
+  const cancelOriginSearch = useCallback(() => {
+    originRequestIdRef.current += 1;
+    originAbortRef.current?.abort();
+    originAbortRef.current = null;
+    setFindingOrigin(false);
+    setOriginStatus("");
+  }, []);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      originRequestIdRef.current += 1;
+      originAbortRef.current?.abort();
+      originAbortRef.current = null;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!visible) cancelOriginSearch();
+  }, [visible, cancelOriginSearch]);
 
   useEffect(() => {
     writePrefs(pluginId, { sorts, groupByFormat });
   }, [pluginId, sorts, groupByFormat]);
 
-  const listInput = useMemo(() => ({ threadId }), [threadId]);
-  const filesQuery = experimental_useRpcQuery({
+  const materialsInput = useMemo(() => ({ threadId }), [threadId]);
+  const materialsQuery = experimental_useRpcQuery({
     contract: materialsRpc,
-    method: "listFiles",
-    input: listInput,
+    method: "listMaterials",
+    input: materialsInput,
     enabled: visible,
   });
-  const storage = filesQuery.data ?? null;
+  const snapshot = materialsQuery.data ?? null;
+
   const filePaths = useMemo(
-    () => storage?.files.map(file => file.path) ?? [],
-    [storage],
+    () => snapshot?.files.map(file => file.path) ?? [],
+    [snapshot],
   );
   const filePathsKey = useMemo(() => filePaths.join("\0"), [filePaths]);
   const metadataInput = useMemo(
@@ -467,15 +684,21 @@ function Materials({ threadId }: { threadId: string }) {
   });
   const refetchMetadataRef = useRef(metadataQuery.refetch);
   refetchMetadataRef.current = metadataQuery.refetch;
-  const prevStorageRef = useRef<{ data: typeof storage; key: string }>({ data: null, key: "" });
+  const prevStorageMetaRef = useRef<{ version: number; key: string; manual: number } | null>(null);
   useEffect(() => {
-    if (!visible) return;
-    const prev = prevStorageRef.current;
-    prevStorageRef.current = { data: storage, key: filePathsKey };
-    if (prev.data !== null && storage !== null && prev.data !== storage && prev.key === filePathsKey && filePaths.length > 0) {
+    if (!visible || !snapshot) return;
+    const prev = prevStorageMetaRef.current;
+    const next = { version: snapshot.storageVersion, key: filePathsKey, manual: manualRefreshCount };
+    prevStorageMetaRef.current = next;
+    if (
+      prev !== null &&
+      prev.key === next.key &&
+      (prev.version !== next.version || prev.manual !== next.manual) &&
+      filePaths.length > 0
+    ) {
       void refetchMetadataRef.current();
     }
-  }, [visible, storage, filePathsKey, filePaths.length]);
+  }, [visible, snapshot, filePathsKey, filePaths.length, manualRefreshCount]);
 
   const lastMetadata = useRef<Map<string, FileMetadata>>(new Map());
   const metadata = useMemo(() => {
@@ -489,220 +712,165 @@ function Materials({ threadId }: { threadId: string }) {
     return lastMetadata.current;
   }, [filePaths.length, metadataQuery.data]);
 
-  const refreshHistory = useCallback(async (replace: boolean) => {
-    historyRequest.current?.abort();
-    const controller = new AbortController();
-    historyRequest.current = controller;
-    setLoadingHistory(true);
-    setHistoryError(false);
-    try {
-      const page = await readHeadHistory(
-        cursor => readHistory(sdk, threadId, controller.signal, cursor),
-        historyRef.current,
-        replace,
-        controller.signal,
-      );
-      if (controller.signal.aborted) return;
-      setHistory(prev => {
-        const next = replace ? page : mergeHistoryPage(prev, page);
-        historyRef.current = next;
-        return next;
-      });
-    } catch {
-      if (!controller.signal.aborted) setHistoryError(true);
-    } finally {
-      if (historyRequest.current === controller) {
-        historyRequest.current = null;
-        setLoadingHistory(false);
+  const storageRoot = snapshot?.root ?? "";
+  const windowsRoot = isWindowsRoot(storageRoot);
+  const normalizePanelPath = useCallback(
+    (path: string) => {
+      const slash = path.replaceAll("\\", "/");
+      return windowsRoot ? slash.toLowerCase() : slash;
+    },
+    [windowsRoot],
+  );
+
+  const openFilePaths = useMemo(() => {
+    const open = new Set<string>();
+    for (const tab of panelTabs.tabs) {
+      if (tab.detail.kind === "file") {
+        open.add(normalizePanelPath(tab.detail.path));
       }
     }
-  }, [sdk, threadId]);
+    return open;
+  }, [panelTabs.tabs, normalizePanelPath]);
 
-  const flushPendingRefresh = useCallback(() => {
-    const mode = pendingRefreshRef.current;
-    if (mode === "none") return;
-    if (olderRequest.current && mode !== "replace") return;
-    pendingRefreshRef.current = "none";
-    clearTimeout(refreshTimerRef.current);
-    refreshTimerRef.current = undefined;
-    refreshDeadlineRef.current = Infinity;
-    void refreshHistory(mode === "replace");
-  }, [refreshHistory]);
-
-  const cancelHistoryRead = useCallback(() => {
-    olderRequest.current?.abort();
-    olderRequest.current = null;
-    setLoadingOlder(false);
-    setFindingOrigin(false);
-    setOriginStatus("");
-  }, []);
+  const storageFullPath = useCallback((path: string) => {
+    if (!storageRoot) return path;
+    const sep = storageRoot.includes("\\") ? "\\" : "/";
+    const normalizedRoot = storageRoot.replace(/[\\/]+$/u, "");
+    return normalizedRoot + sep + (sep === "\\" ? path.replaceAll("/", "\\") : path);
+  }, [storageRoot]);
 
   useEffect(() => {
-    if (!visible) return;
-    setOriginStatus("");
-    setOlderError(false);
-    void refreshHistory(false);
-    const scheduleHistoryRefresh = (mode: "merge" | "replace", delayMs: number) => {
-      if (mode === "replace") {
-        pendingRefreshRef.current = "replace";
-        if (olderRequest.current) cancelHistoryRead();
-      } else if (pendingRefreshRef.current === "none") {
-        pendingRefreshRef.current = "merge";
+    if (openedByMaterials.size === 0) return;
+    setOpenedByMaterials(prev => {
+      let changed = false;
+      const next = new Set<string>();
+      for (const path of prev) {
+        const fullKey = storageRoot ? normalizePanelPath(storageFullPath(path)) : null;
+        if (openFilePaths.has(normalizePanelPath(path)) || (fullKey !== null && openFilePaths.has(fullKey))) {
+          next.add(path);
+        } else {
+          changed = true;
+        }
       }
-      const target = Date.now() + delayMs;
-      if (refreshTimerRef.current !== undefined && refreshDeadlineRef.current <= target) return;
-      clearTimeout(refreshTimerRef.current);
-      refreshDeadlineRef.current = target;
-      refreshTimerRef.current = setTimeout(() => {
-        refreshTimerRef.current = undefined;
-        refreshDeadlineRef.current = Infinity;
-        flushPendingRefresh();
-      }, delayMs);
-    };
-    const unsubscribe = sdk.subscribe({
-      event: "thread:changed",
-      threadId,
-      callback: event => {
-        const rewritten = event.changes.includes("history-rewritten") || event.changes.includes("history-compacted");
-        const appended = event.changes.includes("events-appended") && (
-          !event.metadata?.eventTypes ||
-          event.metadata.eventTypes.some(type =>
-            type === "turn/completed" || type === "item/completed" || type === "client/turn/start"
-          )
-        );
-        if (rewritten) scheduleHistoryRefresh("replace", 100);
-        else if (appended) scheduleHistoryRefresh("merge", 400);
-      },
+      return changed ? next : prev;
     });
-    return () => {
-      clearTimeout(refreshTimerRef.current);
-      refreshTimerRef.current = undefined;
-      refreshDeadlineRef.current = Infinity;
-      pendingRefreshRef.current = "none";
-      unsubscribe();
-      historyRequest.current?.abort();
-      historyRequest.current = null;
-      olderRequest.current?.abort();
-      olderRequest.current = null;
-      setLoadingOlder(false);
-      setFindingOrigin(false);
-    };
-  }, [sdk, threadId, visible, refreshHistory, flushPendingRefresh, cancelHistoryRead]);
+  }, [openFilePaths, openedByMaterials.size, storageRoot, storageFullPath, normalizePanelPath]);
 
-  async function loadOlder(search?: FileEntry) {
-    const start = historyRef.current;
-    if (!start?.cursor || olderRequest.current) return;
-    const controller = new AbortController();
-    olderRequest.current = controller;
-    setLoadingOlder(true);
-    setOlderError(false);
-    let next = start;
-    if (search) {
-      setFindingOrigin(true);
-      setOriginStatus("Finding the message for " + search.name + "…");
+  const isFileOpenInPanel = useCallback((path: string) => {
+    if (openFilePaths.size === 0) return false;
+    if (storageRoot && openFilePaths.has(normalizePanelPath(storageFullPath(path)))) {
+      return true;
     }
-    try {
-      while (next.cursor) {
-        const current = next.cursor;
-        const page = await readHistory(sdk, threadId, controller.signal, current);
-        if (controller.signal.aborted) return;
-        next = prependOlderPage(next, page, current);
-        if (!search) return;
-        const origin = storageOrigins(page.messages, stored.paths, storage?.root ?? "", threadId).get(search.path);
-        if (origin) {
-          setOriginStatus("");
-          navigate.toThread(threadId, { messageSeq: origin.seq });
-          return;
-        }
-      }
-      if (search) setOriginStatus("No message found for " + search.name + ".");
-    } catch (error) {
-      if (!controller.signal.aborted) {
-        if (search) setOriginStatus("Couldn't search earlier messages. Try again.");
-        else setOlderError(true);
-        experimental_showErrorToast({
-          error,
-          fallbackMessage: search ? "Couldn't search earlier messages" : "Couldn't load earlier messages",
-        });
-      }
-    } finally {
-      if (olderRequest.current === controller) {
-        if (next !== start && !controller.signal.aborted) {
-          historyRef.current = next;
-          setHistory(next);
-        }
-        olderRequest.current = null;
-        setLoadingOlder(false);
-        setFindingOrigin(false);
-        flushPendingRefresh();
-      }
+    return openedByMaterials.has(path) && openFilePaths.has(normalizePanelPath(path));
+  }, [openFilePaths, storageRoot, storageFullPath, normalizePanelPath, openedByMaterials]);
+
+  const allFiles = useMemo(() => snapshot?.files ?? [], [snapshot]);
+  const originMap = useMemo(() => {
+    const map = new Map<string, RpcFileOrigin>();
+    for (const entry of snapshot?.origins ?? []) {
+      map.set(entry.path, entry);
     }
-  }
+    return map;
+  }, [snapshot?.origins]);
+  const allAttachments = useMemo(() => snapshot?.attachments ?? [], [snapshot]);
+  const allLinks = useMemo(() => snapshot?.links ?? [], [snapshot]);
+  const allCommands = useMemo(() => snapshot?.commands ?? [], [snapshot]);
 
-  function goToFileMessage(file: FileEntry, origin?: MessageOrigin) {
-    setOriginStatus("");
-    if (origin) {
-      navigate.toThread(threadId, { messageSeq: origin.seq });
-    } else if (history?.cursor) {
-      void loadOlder(file);
-    } else {
-      setOriginStatus(historyError ? "Couldn't load messages. Refresh and try again." : "No message found for " + file.name + ".");
-    }
-  }
-
-  function selectView(next: View) {
-    if (next === view) return;
-    if (findingOrigin) cancelHistoryRead();
-    setOriginStatus("");
-    setView(next);
-  }
-
-  const stored = useMemo(() => {
-    const files = storage?.files ?? [];
-    const paths = new Set(files.map(file => file.path));
-    const origins = storageOrigins(history?.messages ?? [], paths, storage?.root ?? "", threadId);
-    const attachments = attachmentImages(history?.messages ?? [], projectId, threadId, paths, storage?.root ?? "");
-    return {
-      files, paths, origins, attachments,
-      formats: [...new Set(files.map(file => extension(file.name)))].sort(compareExtensions),
-    };
-  }, [storage, history, projectId, threadId]);
-  const links = useMemo(() => threadLinks(history?.messages ?? []), [history]);
-  const commands = useMemo(() => history?.messages.flatMap(messageCommands) ?? [], [history]);
-  const images = useMemo(() => [
-    ...stored.files.filter(file => imageFormats.has(extension(file.name))).map(file => ({
-      ...file, src: storageImageUrl(threadId, file.path), origin: stored.origins.get(file.path),
-      info: metadata.get(file.path), attachment: undefined as AttachmentImage | undefined,
+  const allImages = useMemo(() => [
+    ...allFiles.filter(file => imageFormats.has(extension(file.name))).map(file => {
+      const origin = originMap.get(file.path);
+      return {
+        ...file,
+        src: storageImageUrl(threadId, file.path),
+        origin: origin as RpcMessageOrigin | undefined,
+        seqs: origin?.seqs ?? [],
+        info: metadata.get(file.path),
+        attachment: undefined as RpcAttachmentImage | undefined,
+      };
+    }),
+    ...allAttachments.map(attachment => ({
+      name: attachment.name,
+      path: attachment.url,
+      src: attachment.url,
+      origin: attachment as RpcMessageOrigin,
+      seqs: attachment.seqs,
+      info: undefined as FileMetadata | undefined,
+      attachment,
     })),
-    ...stored.attachments.map(attachment => ({
-      name: attachment.name, path: attachment.url, src: attachment.url, origin: attachment,
-      info: undefined as FileMetadata | undefined, attachment,
-    })),
-  ], [stored, metadata, threadId]);
+  ], [allFiles, originMap, metadata, allAttachments, threadId]);
 
-  function handleTabs(event: KeyboardEvent<HTMLDivElement>) {
-    const index = tabs.findIndex(tab => tab.id === view);
-    const target = event.key === "ArrowRight" ? (index + 1) % tabs.length
-      : event.key === "ArrowLeft" ? (index + tabs.length - 1) % tabs.length
-      : event.key === "Home" ? 0 : event.key === "End" ? tabs.length - 1 : -1;
-    if (target === -1) return;
-    event.preventDefault();
-    selectView(tabs[target].id);
-    event.currentTarget.querySelectorAll<HTMLButtonElement>("button")[target]?.focus();
-  }
+  // Apply messageSeq / view target requested by messageAction or Thread Info section
+  const pendingTarget = useMaterialsTarget(threadId);
+  useEffect(() => {
+    if (!pendingTarget || !visible) return;
+    if (typeof pendingTarget.messageSeq === "number" && !pendingTarget.view && !snapshot) {
+      return;
+    }
+    if (pendingTarget.messageSeq !== undefined) {
+      setMessageSeqFilter(pendingTarget.messageSeq);
+    }
+    if (pendingTarget.view) {
+      setView(pendingTarget.view);
+    } else if (typeof pendingTarget.messageSeq === "number" && snapshot) {
+      const seq = pendingTarget.messageSeq;
+      const hasInView: Record<View, boolean> = {
+        files: allFiles.some(file => originMap.get(file.path)?.seqs.includes(seq)),
+        images: allImages.some(image => image.seqs.includes(seq)),
+        links: allLinks.some(link => link.seqs.includes(seq)),
+        commands: allCommands.some(command => command.seq === seq),
+      };
+      if (!hasInView[view]) {
+        const firstMatch = tabs.find(tab => hasInView[tab.id]);
+        if (firstMatch) setView(firstMatch.id);
+      }
+    }
+    consumeMaterialsTarget(threadId, pendingTarget.id);
+  }, [pendingTarget, visible, snapshot, threadId, view, allFiles, originMap, allImages, allLinks, allCommands]);
+
+  // Apply messageSeq scope before tab-specific filters and search
+  const scopedFiles = useMemo(
+    () => messageSeqFilter === null
+      ? allFiles
+      : allFiles.filter(file => originMap.get(file.path)?.seqs.includes(messageSeqFilter)),
+    [allFiles, originMap, messageSeqFilter],
+  );
+  const scopedImages = useMemo(
+    () => messageSeqFilter === null
+      ? allImages
+      : allImages.filter(image => image.seqs.includes(messageSeqFilter)),
+    [allImages, messageSeqFilter],
+  );
+  const scopedLinks = useMemo(
+    () => messageSeqFilter === null
+      ? allLinks
+      : allLinks.filter(link => link.seqs.includes(messageSeqFilter)),
+    [allLinks, messageSeqFilter],
+  );
+  const scopedCommands = useMemo(
+    () => messageSeqFilter === null
+      ? allCommands
+      : allCommands.filter(command => command.seq === messageSeqFilter),
+    [allCommands, messageSeqFilter],
+  );
+
+  const availableFormats = useMemo(
+    () => [...new Set(scopedFiles.map(file => extension(file.name)))].sort(compareExtensions),
+    [scopedFiles],
+  );
+  const availableDomains = useMemo(
+    () => [...new Set(scopedLinks.map(link => linkHost(link.url)).filter(Boolean))].sort(names.compare),
+    [scopedLinks],
+  );
 
   const decodedFormat = decodeFormatValue(format);
-  const activeFormat = decodedFormat !== null && stored.formats.includes(decodedFormat) ? format : "";
-  const activeFormatExt = activeFormat ? decodedFormat : null;
+  const activeFormat = decodedFormat !== null && availableFormats.includes(decodedFormat) ? format : ALL_VALUE;
+  const activeFormatExt = activeFormat !== ALL_VALUE ? decodedFormat : null;
+  const activeDomain = linkDomain !== ALL_VALUE && availableDomains.includes(linkDomain) ? linkDomain : ALL_VALUE;
+
   const rawSort = sorts[view];
   const sort: Sort = view === "files" && !metadata.size && rawSort !== "name" ? "name"
     : view === "images" && !metadata.size && rawSort === "largest" ? "newest"
     : rawSort;
-  const query = queries[view].trim().toLocaleLowerCase();
-  const filesQueryText = queries.files.trim().toLocaleLowerCase();
-  const imagesQueryText = queries.images.trim().toLocaleLowerCase();
-  const linksQueryText = queries.links.trim().toLocaleLowerCase();
-  const commandsQueryText = queries.commands.trim().toLocaleLowerCase();
   const filesSort: Sort = !metadata.size && sorts.files !== "name" ? "name" : sorts.files;
   const imagesSort: Sort = !metadata.size && sorts.images === "largest" ? "newest" : sorts.images;
 
@@ -711,18 +879,52 @@ function Materials({ threadId }: { threadId: string }) {
       target: { kind: "thread-storage", threadId, path: file.path },
       location: null,
     });
-    if (!opened) {
+    if (opened) {
+      setOpenedByMaterials(prev => (prev.has(file.path) ? prev : new Set([...prev, file.path])));
+    } else {
       toast.error("Couldn't open preview for " + file.name);
     }
   }, [navigate, threadId]);
 
+  const filesByFormat = useMemo(
+    () => activeFormatExt === null
+      ? scopedFiles
+      : scopedFiles.filter(file => extension(file.name) === activeFormatExt),
+    [scopedFiles, activeFormatExt],
+  );
+  const imagesBySource = useMemo(
+    () => imageSource === "all"
+      ? scopedImages
+      : scopedImages.filter(image => imageSource === "attachment" ? Boolean(image.attachment) : !image.attachment),
+    [scopedImages, imageSource],
+  );
+  const linksByFacets = useMemo(
+    () => scopedLinks.filter(link =>
+      (linkRole === "all" || link.role === linkRole) &&
+      (activeDomain === ALL_VALUE || linkHost(link.url) === activeDomain),
+    ),
+    [scopedLinks, linkRole, activeDomain],
+  );
+  const commandsByShell = useMemo(
+    () => shellFilter === "all"
+      ? scopedCommands
+      : scopedCommands.filter(command => command.shell === shellFilter),
+    [scopedCommands, shellFilter],
+  );
+
   const filteredFiles = useMemo(() => {
-    const list = stored.files.filter(file =>
-      (!filesQueryText || file.path.toLocaleLowerCase().includes(filesQueryText) || file.name.toLocaleLowerCase().includes(filesQueryText)) &&
-      (activeFormatExt === null || extension(file.name) === activeFormatExt)
-    );
-    list.sort((a, b) => {
-      if (groupByFormat) {
+    const q = queries.files.trim();
+    const matched = q
+      ? [...experimental_searchPickerOptions({
+          options: filesByFormat,
+          query: q,
+          getLabel: file => file.name,
+          getAliases: file => [file.path, extension(file.name)],
+        })]
+      : [...filesByFormat];
+    const shouldGroup = groupByFormat && !q;
+    matched.sort((a, b) => {
+      if (shouldGroup) {
         const groupOrder = compareExtensions(extension(a.name), extension(b.name));
         if (groupOrder) return groupOrder;
       }
@@ -733,11 +935,12 @@ function Materials({ threadId }: { threadId: string }) {
         : filesSort === "largest" ? (bInfo?.size ?? -1) - (aInfo?.size ?? -1) : 0;
       return order || names.compare(a.name, b.name) || names.compare(a.path, b.path);
     });
-    return list;
-  }, [stored.files, filesQueryText, activeFormatExt, groupByFormat, metadata, filesSort]);
+    return matched;
+  }, [filesByFormat, queries.files, groupByFormat, metadata, filesSort]);
 
   const fileGroups = useMemo(() => {
-    if (!groupByFormat) return [{ key: "__all__", label: "", files: filteredFiles }];
+    const searching = Boolean(queries.files.trim());
+    if (!groupByFormat || searching) return [{ key: "__all__", label: "", files: filteredFiles }];
     const groups: { key: string; label: string; files: FileEntry[] }[] = [];
     for (const file of filteredFiles) {
       const ext = extension(file.name);
@@ -750,72 +953,310 @@ function Materials({ threadId }: { threadId: string }) {
       }
     }
     return groups;
-  }, [filteredFiles, groupByFormat]);
+  }, [filteredFiles, groupByFormat, queries.files]);
 
   const filteredImages = useMemo(() => {
-    const list = images.filter(image => !imagesQueryText || image.name.toLocaleLowerCase().includes(imagesQueryText));
-    list.sort((a, b) => {
+    const q = queries.images.trim();
+    const matched = q
+      ? [...experimental_searchPickerOptions({
+          options: imagesBySource,
+          query: q,
+          getLabel: image => image.name,
+          getAliases: image => [image.path, image.attachment ? "attachment" : "storage"],
+        })]
+      : [...imagesBySource];
+    matched.sort((a, b) => {
       const order = imagesSort === "largest" ? (b.info?.size ?? -1) - (a.info?.size ?? -1)
         : imagesSort === "newest" ? (b.info?.modified ?? b.origin?.date ?? -1) - (a.info?.modified ?? a.origin?.date ?? -1) : 0;
       return order || names.compare(a.name, b.name);
     });
-    return list;
-  }, [images, imagesQueryText, imagesSort]);
+    return matched;
+  }, [imagesBySource, queries.images, imagesSort]);
 
   const filteredLinks = useMemo(() => {
-    const list = links.filter(link => !linksQueryText || link.title.toLocaleLowerCase().includes(linksQueryText) || link.url.toLocaleLowerCase().includes(linksQueryText));
-    list.sort((a, b) => sorts.links === "name" ? names.compare(a.title, b.title) : b.seq - a.seq);
-    return list;
-  }, [links, linksQueryText, sorts.links]);
+    const q = queries.links.trim();
+    const matched = q
+      ? [...experimental_searchPickerOptions({
+          options: linksByFacets,
+          query: q,
+          getLabel: link => link.title,
+          getAliases: link => [link.url, linkHost(link.url)],
+        })]
+      : [...linksByFacets];
+    matched.sort((a, b) => sorts.links === "name" ? names.compare(a.title, b.title) : b.seq - a.seq);
+    return matched;
+  }, [linksByFacets, queries.links, sorts.links]);
 
   const filteredCommands = useMemo(() => {
-    const list = commands.filter(command => !commandsQueryText || command.code.toLocaleLowerCase().includes(commandsQueryText) || command.language.toLocaleLowerCase().includes(commandsQueryText));
-    list.sort((a, b) => (sorts.commands === "oldest" ? a.seq - b.seq : b.seq - a.seq) || a.index - b.index);
-    return list;
-  }, [commands, commandsQueryText, sorts.commands]);
+    const q = queries.commands.trim();
+    const matched = q
+      ? [...experimental_searchPickerOptions({
+          options: commandsByShell,
+          query: q,
+          getLabel: command => command.code,
+          getAliases: command => [command.language, command.shell],
+        })]
+      : [...commandsByShell];
+    matched.sort((a, b) => (sorts.commands === "oldest" ? a.seq - b.seq : b.seq - a.seq) || a.index - b.index);
+    return matched;
+  }, [commandsByShell, queries.commands, sorts.commands]);
+
+  const activeCount = { files: filteredFiles.length, images: filteredImages.length, links: filteredLinks.length, commands: filteredCommands.length }[view];
+  const counts = { files: scopedFiles.length, images: scopedImages.length, links: scopedLinks.length, commands: scopedCommands.length };
+  const currentQuery = queries[view].trim();
+
+  // Cross-tab match hints computed only when current search yields zero items, honoring target tab filters.
+  const crossTabMatches = useMemo(() => {
+    if (!currentQuery || activeCount > 0) return [];
+    const results: { view: View; label: string; count: number }[] = [];
+    if (view !== "files") {
+      const count = experimental_searchPickerOptions({
+        options: filesByFormat,
+        query: currentQuery,
+        getLabel: f => f.name,
+        getAliases: f => [f.path, extension(f.name)],
+      }).length;
+      if (count > 0) results.push({ view: "files", label: "Files", count });
+    }
+    if (view !== "images") {
+      const count = experimental_searchPickerOptions({
+        options: imagesBySource,
+        query: currentQuery,
+        getLabel: i => i.name,
+        getAliases: i => [i.path, i.attachment ? "attachment" : "storage"],
+      }).length;
+      if (count > 0) results.push({ view: "images", label: "Images", count });
+    }
+    if (view !== "links") {
+      const count = experimental_searchPickerOptions({
+        options: linksByFacets,
+        query: currentQuery,
+        getLabel: l => l.title,
+        getAliases: l => [l.url, linkHost(l.url)],
+      }).length;
+      if (count > 0) results.push({ view: "links", label: "Links", count });
+    }
+    if (view !== "commands") {
+      const count = experimental_searchPickerOptions({
+        options: commandsByShell,
+        query: currentQuery,
+        getLabel: c => c.code,
+        getAliases: c => [c.language, c.shell],
+      }).length;
+      if (count > 0) results.push({ view: "commands", label: "Commands", count });
+    }
+    return results;
+  }, [currentQuery, activeCount, view, filesByFormat, imagesBySource, linksByFacets, commandsByShell]);
 
   const lightboxIndex = lightboxPath !== null ? filteredImages.findIndex(image => image.path === lightboxPath) : -1;
   const activeLightbox = lightboxIndex >= 0 ? filteredImages[lightboxIndex] : null;
 
-  const activeCount = { files: filteredFiles.length, images: filteredImages.length, links: filteredLinks.length, commands: filteredCommands.length }[view];
-  const counts = { files: stored.files.length, images: images.length, links: links.length, commands: commands.length };
   const fromHistory = view === "links" || view === "commands";
-  const hasStorageImages = stored.files.some(file => imageFormats.has(extension(file.name)));
-  const fileError = Boolean(filesQuery.error);
-  const noData = view === "files" ? !storage
-    : view === "images" ? (!storage && !history)
-    : !history;
-  const error = view === "files" ? fileError
-    : view === "images" ? (fileError || (!hasStorageImages && !images.length && historyError))
-    : historyError;
-  const loading = view === "files" ? filesQuery.isLoading
-    : view === "images" ? (filesQuery.isLoading || (!hasStorageImages && !images.length && loadingHistory))
-    : loadingHistory;
-  const storageTruncated = !fromHistory && storage?.truncated;
-  const hasFilter = Boolean(query || (view === "files" && activeFormat));
-  const refreshing = filesQuery.isFetching || loadingHistory;
+  const hasMore = Boolean(snapshot?.hasMore);
+  const historyTruncated = Boolean(snapshot?.historyTruncated);
+  const historyError = Boolean(snapshot?.historyError);
+  const storageError = Boolean(snapshot?.storageError);
+  const queryError = Boolean(materialsQuery.error);
+  const noData = !snapshot;
+  const loading = materialsQuery.isLoading && noData;
+
+  useEffect(() => {
+    if (!loading) {
+      setSkeletonReady(false);
+      return;
+    }
+    const timer = setTimeout(() => setSkeletonReady(true), 150);
+    return () => clearTimeout(timer);
+  }, [loading]);
+
+  const activeFilterCount = (
+    (view === "files" && activeFormat !== ALL_VALUE ? 1 : 0) +
+    (view === "images" && imageSource !== "all" ? 1 : 0) +
+    (view === "links" && linkRole !== "all" ? 1 : 0) +
+    (view === "links" && activeDomain !== ALL_VALUE ? 1 : 0) +
+    (view === "commands" && shellFilter !== "all" ? 1 : 0)
+  );
+  const hasNonDefaultSort = sort !== defaultSorts[view] || (view === "files" && !groupByFormat);
+  const hasAnyFilter = Boolean(currentQuery) || activeFilterCount > 0;
+  const refreshing = materialsQuery.isFetching || loadingOlder;
   const sortUnavailableHint = !metadata.size ? "Date and size sorting requires host file metadata" : undefined;
 
-  const storageFullPath = (path: string) => {
-    const root = storage?.root;
-    if (!root) return path;
-    const sep = root.includes("\\") ? "\\" : "/";
-    const normalizedRoot = root.replace(/[\\/]+$/u, "");
-    return normalizedRoot + sep + (sep === "\\" ? path.replaceAll("/", "\\") : path);
-  };
+  function resetTabFilters() {
+    setQueries(prev => ({ ...prev, [view]: "" }));
+    if (view === "files") setFormat(ALL_VALUE);
+    if (view === "images") setImageSource("all");
+    if (view === "links") {
+      setLinkRole("all");
+      setLinkDomain(ALL_VALUE);
+    }
+    if (view === "commands") setShellFilter("all");
+  }
 
-  async function refresh() {
-    cancelHistoryRead();
-    pendingRefreshRef.current = "none";
-    const beforeStorage = storage;
-    void refreshHistory(false);
-    await filesQuery.refetch();
-    if (filePaths.length > 0 && prevStorageRef.current.data === beforeStorage) {
-      void metadataQuery.refetch();
+  async function loadEarlierMessages() {
+    if (!hasMore || loadingOlder) return;
+    setLoadingOlder(true);
+    setOlderError(false);
+    try {
+      await rpc.call("loadEarlier", { threadId });
+    } catch (error) {
+      if (mountedRef.current) setOlderError(true);
+      experimental_showErrorToast({ error, fallbackMessage: "Couldn't load earlier messages" });
+    } finally {
+      if (mountedRef.current) setLoadingOlder(false);
     }
   }
 
-  return <div className="tm">
+  async function goToFileMessage(file: FileEntry, origin?: RpcMessageOrigin) {
+    setOriginStatus("");
+    if (origin) {
+      navigate.toThread(threadId, { messageSeq: origin.seq });
+      return;
+    }
+    if (!hasMore) {
+      setOriginStatus(
+        historyError ? "Couldn't load messages. Refresh and try again."
+          : historyTruncated ? `Not found in the latest ${snapshot?.messageCount ?? 0} messages (index limit reached).`
+          : "No message found for " + file.name + ".",
+      );
+      return;
+    }
+    originAbortRef.current?.abort();
+    const controller = new AbortController();
+    originAbortRef.current = controller;
+    const reqId = ++originRequestIdRef.current;
+    setFindingOrigin(true);
+    setOriginStatus("Finding the message for " + file.name + "…");
+    try {
+      const result = await sdk.plugins.callRpc({
+        pluginId,
+        method: "findFileOrigin",
+        input: { threadId, path: file.path },
+        outputSchema: materialsRpc.findFileOrigin.output,
+        signal: controller.signal,
+      });
+      if (controller.signal.aborted || originRequestIdRef.current !== reqId || !mountedRef.current || !visibleRef.current) {
+        return;
+      }
+      if (result.status === "found" && result.origin) {
+        setOriginStatus("");
+        navigate.toThread(threadId, { messageSeq: result.origin.seq });
+      } else if (result.status === "limit-reached") {
+        setOriginStatus(`Not found within the search limit for ${file.name}.`);
+      } else if (result.status === "superseded") {
+        setOriginStatus("History changed while searching. Try again.");
+      } else if (result.status === "error") {
+        setOriginStatus("Couldn't search earlier messages. Try again.");
+      } else {
+        setOriginStatus("No message found for " + file.name + ".");
+      }
+    } catch (error) {
+      if (controller.signal.aborted || originRequestIdRef.current !== reqId || !mountedRef.current || !visibleRef.current) {
+        return;
+      }
+      if (error instanceof Error && error.name === "AbortError") return;
+      setOriginStatus("Couldn't search earlier messages. Try again.");
+      experimental_showErrorToast({ error, fallbackMessage: "Couldn't search earlier messages" });
+    } finally {
+      if (originAbortRef.current === controller) originAbortRef.current = null;
+      if (originRequestIdRef.current === reqId && mountedRef.current) setFindingOrigin(false);
+    }
+  }
+
+  function selectView(next: View) {
+    if (next === view) return;
+    if (findingOrigin) cancelOriginSearch();
+    setOriginStatus("");
+    setView(next);
+  }
+
+  async function refresh() {
+    cancelOriginSearch();
+    setOlderError(false);
+    await materialsQuery.refetch();
+    if (mountedRef.current) setManualRefreshCount(count => count + 1);
+  }
+
+  function handleTabs(event: KeyboardEvent<HTMLDivElement>) {
+    const index = tabs.findIndex(tab => tab.id === view);
+    const target = event.key === "ArrowRight" ? (index + 1) % tabs.length
+      : event.key === "ArrowLeft" ? (index + tabs.length - 1) % tabs.length
+      : event.key === "Home" ? 0 : event.key === "End" ? tabs.length - 1 : -1;
+    if (target === -1) return;
+    event.preventDefault();
+    selectView(tabs[target].id);
+    event.currentTarget.querySelectorAll<HTMLButtonElement>("button")[target]?.focus();
+  }
+
+  function handlePanelKeyDown(event: KeyboardEvent<HTMLDivElement>) {
+    if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return;
+    const target = event.target;
+    if (!(target instanceof Node) || !rootRef.current?.contains(target)) return;
+    if (isEditableElement(target) || isInteractiveOverlayOrCode(target)) return;
+    if (experimental_matchesShortcutKey(event, "/")) {
+      event.preventDefault();
+      searchInputRef.current?.focus();
+      return;
+    }
+    if (!contentRef.current?.contains(target)) return;
+    const moveNext = event.key === "ArrowDown" || experimental_matchesShortcutKey(event, "j");
+    const movePrev = event.key === "ArrowUp" || experimental_matchesShortcutKey(event, "k");
+    if (!moveNext && !movePrev) return;
+    const items = Array.from(contentRef.current.querySelectorAll<HTMLElement>("[data-tm-focusable]"));
+    if (!items.length) return;
+    event.preventDefault();
+    const active = document.activeElement as HTMLElement | null;
+    const currentIndex = active ? items.indexOf(active) : -1;
+    const nextIndex = moveNext
+      ? (currentIndex < 0 ? 0 : Math.min(currentIndex + 1, items.length - 1))
+      : (currentIndex <= 0 ? 0 : currentIndex - 1);
+    items[nextIndex]?.focus();
+  }
+
+  const sortOptions = useMemo<SelectOption[]>(() => {
+    const list: SelectOption[] = [];
+    if (view !== "commands") list.push({ value: "name", label: "By name" });
+    list.push({ value: "newest", label: "Newest first", disabled: view === "files" && !metadata.size });
+    if (view === "files" || view === "commands") {
+      list.push({ value: "oldest", label: "Oldest first", disabled: view === "files" && !metadata.size });
+    }
+    if (!fromHistory) {
+      list.push({ value: "largest", label: "Largest first", disabled: !metadata.size });
+    }
+    return list;
+  }, [view, fromHistory, metadata.size]);
+
+  const formatOptions = useMemo<SelectOption[]>(() => [
+    { value: ALL_VALUE, label: "All formats" },
+    ...availableFormats.map(item => ({
+      value: formatOptionValue(item),
+      label: item.toUpperCase() || "No extension",
+    })),
+  ], [availableFormats]);
+
+  const domainOptions = useMemo<SelectOption[]>(() => [
+    { value: ALL_VALUE, label: "All domains" },
+    ...availableDomains.map(host => ({ value: host, label: host })),
+  ], [availableDomains]);
+
+  const tabBlockingError = (queryError && noData)
+    ? "Couldn't load materials"
+    : (view === "files" && storageError && activeCount === 0)
+      ? "Couldn't list thread storage files"
+      : (view === "images" && storageError && historyError && activeCount === 0)
+        ? "Couldn't load images"
+        : (fromHistory && historyError && activeCount === 0)
+          ? "Couldn't load messages"
+          : null;
+
+  const showFooter = Boolean(
+    originStatus ||
+    hasMore ||
+    historyTruncated ||
+    (!fromHistory && snapshot?.truncated) ||
+    (!noData && (queryError || historyError || (!fromHistory && storageError))),
+  );
+
+  return <div className="tm" ref={rootRef} onKeyDown={handlePanelKeyDown}>
     <div className="tm-controls">
       <div className="tm-tabs" role="tablist" aria-label="Thread materials" onKeyDown={handleTabs}>
         {tabs.map(tab => <button key={tab.id} type="button" role="tab" id={id + tab.id}
@@ -825,85 +1266,211 @@ function Materials({ threadId }: { threadId: string }) {
           <span className="tm-count">{counts[tab.id]}</span>
         </button>)}
       </div>
-      <div className="tm-search">
-        <Icon name="Search" />
-        <input type="search" aria-label="Search materials" value={queries[view]}
-          placeholder={view === "links" ? "Search by title or URL" : view === "commands" ? "Search commands" : "Search by name"}
-          onChange={event => setQueries({ ...queries, [view]: event.target.value })}
-          onKeyDown={event => {
-            if (event.key === "Escape" && queries[view]) {
-              event.stopPropagation();
-              event.preventDefault();
-              setQueries({ ...queries, [view]: "" });
-            }
-          }} />
-        {queries[view] && <button
-          type="button"
-          className="tm-search-clear"
-          aria-label="Clear search"
-          title="Clear search"
-          onClick={() => setQueries({ ...queries, [view]: "" })}
-        >
-          <Icon name="X" />
-        </button>}
-      </div>
-      <div className="tm-options">
-        {view === "files" && <select aria-label="File format" value={activeFormat} onChange={event => setFormat(event.target.value)}>
-          <option value="">All formats</option>
-          {stored.formats.map(item => <option value={formatOptionValue(item)} key={formatOptionValue(item)}>
-            {item.toUpperCase() || "No extension"}
-          </option>)}
-        </select>}
-        <select aria-label="Sort" title={sortUnavailableHint} value={sort}
-          onChange={event => setSorts({ ...sorts, [view]: event.target.value as Sort })}>
-          {view !== "commands" && <option value="name">By name</option>}
-          <option value="newest" disabled={view === "files" && !metadata.size}>Newest first</option>
-          {(view === "files" || view === "commands") && <option value="oldest" disabled={view === "files" && !metadata.size}>Oldest first</option>}
-          {!fromHistory && <option value="largest" disabled={!metadata.size}>Largest first</option>}
-        </select>
-        {view === "files" && <label className="tm-group-toggle">
-          <input type="checkbox" checked={groupByFormat} onChange={event => setGroupByFormat(event.target.checked)} />
-          Group by type
-        </label>}
-        <button className="tm-refresh" type="button" title="Refresh" aria-label="Refresh"
+
+      <div className="tm-toolbar">
+        <div className="tm-search">
+          <Icon name="Search" />
+          <input
+            ref={searchInputRef}
+            type="search"
+            aria-label="Search materials"
+            value={queries[view]}
+            placeholder={view === "links" ? "Search links (/)…" : view === "commands" ? "Search commands (/)…" : "Search materials (/)…"}
+            onChange={event => setQueries(prev => ({ ...prev, [view]: event.target.value }))}
+            onKeyDown={event => {
+              if (event.key === "Escape" && queries[view]) {
+                event.stopPropagation();
+                event.preventDefault();
+                setQueries(prev => ({ ...prev, [view]: "" }));
+              }
+            }}
+          />
+          {queries[view] && <button
+            type="button"
+            className="tm-search-clear"
+            aria-label="Clear search"
+            title="Clear search"
+            onClick={() => setQueries(prev => ({ ...prev, [view]: "" }))}
+          >
+            <Icon name="X" />
+          </button>}
+        </div>
+
+        <Popover.Root>
+          <Popover.Trigger asChild>
+            <button
+              type="button"
+              className={activeFilterCount > 0 || hasNonDefaultSort ? "tm-tool-btn tm-tool-btn-active" : "tm-tool-btn"}
+              aria-label="Filter and sort"
+              title="Filter & sort"
+            >
+              <Icon name="SlidersHorizontal" />
+              {activeFilterCount > 0 && <span className="tm-tool-badge">{activeFilterCount}</span>}
+            </button>
+          </Popover.Trigger>
+          <Popover.Portal>
+            <Popover.Content className="tm-popover" align="end" sideOffset={6} collisionPadding={8}
+              data-bb-portaled-overlay="" data-bb-plugin-root="" data-bb-plugin={pluginId}>
+              <div className="tm-popover-head">
+                <span>Filter &amp; Sort</span>
+                {activeFilterCount > 0 && <button type="button" className="tm-link-btn" onClick={resetTabFilters}>Reset</button>}
+              </div>
+
+              <div className="tm-popover-field">
+                <span className="tm-popover-label">Sort</span>
+                <NativeSelect
+                  label="Sort"
+                  title={sortUnavailableHint}
+                  value={sort}
+                  options={sortOptions}
+                  onValueChange={next => setSorts(prev => ({ ...prev, [view]: next as Sort }))}
+                />
+                {sortUnavailableHint && !fromHistory && <span className="tm-popover-hint">{sortUnavailableHint}</span>}
+              </div>
+
+              {view === "files" && <>
+                <div className="tm-popover-field">
+                  <span className="tm-popover-label">Format</span>
+                  <NativeSelect
+                    label="File format"
+                    value={activeFormat}
+                    options={formatOptions}
+                    onValueChange={setFormat}
+                  />
+                </div>
+                <label className="tm-group-toggle">
+                  <input type="checkbox" checked={groupByFormat} onChange={event => setGroupByFormat(event.target.checked)} />
+                  <span>Group by type</span>
+                </label>
+              </>}
+
+              {view === "images" && <div className="tm-popover-field">
+                <span className="tm-popover-label">Source</span>
+                <NativeSelect
+                  label="Image source"
+                  value={imageSource}
+                  options={[
+                    { value: "all", label: "All images" },
+                    { value: "storage", label: "Thread storage" },
+                    { value: "attachment", label: "Attachments" },
+                  ]}
+                  onValueChange={next => setImageSource(next as ImageSourceFilter)}
+                />
+              </div>}
+
+              {view === "links" && <>
+                <div className="tm-popover-field">
+                  <span className="tm-popover-label">Author</span>
+                  <NativeSelect
+                    label="Link author"
+                    value={linkRole}
+                    options={[
+                      { value: "all", label: "All messages" },
+                      { value: "user", label: "You" },
+                      { value: "assistant", label: "Agent" },
+                    ]}
+                    onValueChange={next => setLinkRole(next as RoleFilter)}
+                  />
+                </div>
+                {availableDomains.length > 1 && <div className="tm-popover-field">
+                  <span className="tm-popover-label">Domain</span>
+                  <NativeSelect
+                    label="Link domain"
+                    value={activeDomain}
+                    options={domainOptions}
+                    onValueChange={setLinkDomain}
+                  />
+                </div>}
+              </>}
+
+              {view === "commands" && <div className="tm-popover-field">
+                <span className="tm-popover-label">Shell</span>
+                <NativeSelect
+                  label="Shell"
+                  value={shellFilter}
+                  options={[
+                    { value: "all", label: "All shells" },
+                    { value: "posix", label: "Bash / POSIX" },
+                    { value: "powershell", label: "PowerShell" },
+                    { value: "cmd", label: "cmd / Batch" },
+                  ]}
+                  onValueChange={next => setShellFilter(next as ShellFilter)}
+                />
+              </div>}
+            </Popover.Content>
+          </Popover.Portal>
+        </Popover.Root>
+
+        <button className="tm-tool-btn" type="button" title="Refresh" aria-label="Refresh"
           disabled={refreshing} onClick={() => void refresh()}>
           <Icon name="ArrowReloadHorizontal" className={refreshing ? "tm-spin" : undefined} />
         </button>
       </div>
-    </div>
-    <div className="tm-content" id={id + "panel"} role="tabpanel" aria-labelledby={id + view}>
-      {loading && !activeCount ? <div className="tm-skeleton" role="status" aria-label="Loading">
-        {Array.from({ length: 4 }, (_, index) => <span key={index} aria-hidden="true" />)}
-      </div> : error && !activeCount ? <div className="tm-empty" role="alert">
-        <p>Couldn't load materials</p>
-        <button className="tm-action" type="button" onClick={() => void refresh()}>Retry</button>
-      </div> : activeCount === 0 ? <div className="tm-empty">
-        {view === "images" ? <ImageGlyph /> : <Icon name={view === "files" ? "FolderOpen" : view === "links" ? "Link" : "Terminal"} />}
-        <p>
-          {hasFilter
-            ? (queries[view].trim() ? `No matches for "${queries[view].trim()}"` : "No matches for this format")
-            : tabs.find(tab => tab.id === view)?.empty}
-        </p>
-        {hasFilter && <button className="tm-action" type="button" onClick={() => {
-          setQueries({ ...queries, [view]: "" });
-          if (view === "files") setFormat("");
-        }}>Clear filters</button>}
-        {!hasFilter && fromHistory && history?.cursor && <button
-          className="tm-action"
+
+      {messageSeqFilter !== null && <div className="tm-scope-bar">
+        <span className="tm-truncate">Message #{messageSeqFilter}</span>
+        <button
           type="button"
-          disabled={loadingOlder || loadingHistory}
-          onClick={() => void loadOlder()}
+          className="tm-link-btn"
+          onClick={() => navigate.toThread(threadId, { messageSeq: messageSeqFilter })}
         >
-          {loadingOlder ? "Loading…" : "Load earlier messages"}
-        </button>}
-      </div> : null}
+          Jump
+        </button>
+        <button
+          type="button"
+          className="tm-scope-clear"
+          aria-label="Show all thread materials"
+          title="Show all materials"
+          onClick={() => setMessageSeqFilter(null)}
+        >
+          <Icon name="X" />
+        </button>
+      </div>}
+    </div>
+
+    <div className="tm-content" ref={contentRef} id={id + "panel"} role="tabpanel" aria-labelledby={id + view}>
+      {loading ? (skeletonReady ? <TabSkeleton view={view} /> : null)
+        : tabBlockingError ? <div className="tm-empty" role="alert">
+          <p>{tabBlockingError}</p>
+          <button className="tm-action" type="button" onClick={() => void refresh()}>Retry</button>
+        </div> : activeCount === 0 ? <div className="tm-empty">
+          {view === "images" ? <ImageGlyph /> : <Icon name={view === "files" ? "FolderOpen" : view === "links" ? "Link" : "Terminal"} />}
+          <p>
+            {messageSeqFilter !== null && !hasAnyFilter
+              ? `No ${view} in message #${messageSeqFilter}`
+              : hasAnyFilter
+                ? (currentQuery ? `No matches for "${currentQuery}"` : "No matches for current filters")
+                : tabs.find(tab => tab.id === view)?.empty}
+          </p>
+          {crossTabMatches.length > 0 && <div className="tm-cross-matches">
+            <span className="tm-subtle">Found in:</span>
+            {crossTabMatches.map(match => (
+              <button
+                key={match.view}
+                type="button"
+                className="tm-chip-btn"
+                onClick={() => {
+                  setQueries(prev => ({ ...prev, [match.view]: queries[view] }));
+                  selectView(match.view);
+                }}
+              >
+                {match.label} ({match.count})
+              </button>
+            ))}
+          </div>}
+          {(hasAnyFilter || messageSeqFilter !== null) && <div className="tm-empty-actions">
+            {hasAnyFilter && <button className="tm-action" type="button" onClick={resetTabFilters}>Clear filters</button>}
+            {messageSeqFilter !== null && <button className="tm-action" type="button" onClick={() => setMessageSeqFilter(null)}>Show all thread materials</button>}
+          </div>}
+        </div> : null}
 
       {view === "files" && fileGroups.map(group => <section key={group.key}>
         {groupByFormat && group.label && <h3 className="tm-group">{group.label}</h3>}
         {group.files.map(file => {
           const kind = extension(file.name);
           const info = metadata.get(file.path);
-          const origin = stored.origins.get(file.path);
+          const origin = originMap.get(file.path);
+          const isOpen = isFileOpenInPanel(file.path);
           const preview = () => openFile(file);
           const storageTarget: ExperimentalLiveFileTarget = { kind: "thread-storage", threadId, path: file.path };
           const spec: FileActionSpec = {
@@ -914,16 +1481,23 @@ function Materials({ threadId }: { threadId: string }) {
             copyPath: storageFullPath(file.path),
             preview,
             previewLabel: "Open preview",
-            goToMessage: () => goToFileMessage(file, origin),
-            searching: findingOrigin || (!origin && (loadingOlder || loadingHistory)),
+            goToMessage: () => void goToFileMessage(file, origin),
+            searching: findingOrigin || (!origin && loadingOlder),
           };
+          const parentDir = file.name !== file.path ? file.path.slice(0, file.path.lastIndexOf("/")) : "";
           return <FileContextMenu key={file.path} spec={spec}>
-            <div className="tm-file-row">
-              <button className="tm-file" type="button" onClick={preview} title={file.path}>
+            <div className={isOpen ? "tm-file-row tm-file-row-open" : "tm-file-row"}>
+              <button className="tm-file" data-tm-focusable="" type="button" onClick={preview} title={file.path}>
                 <FileTypeIcon ext={kind} />
                 <span className="tm-file-name">
-                  <span className="tm-truncate">{file.name}</span>
-                  {file.name !== file.path && <span className="tm-subtle tm-truncate">{file.path.slice(0, file.path.lastIndexOf("/"))}</span>}
+                  <span className="tm-file-title-line">
+                    <span className="tm-truncate tm-file-title">{file.name}</span>
+                    {isOpen && <span className="tm-open-pill">Open</span>}
+                  </span>
+                  {(parentDir || origin) && <span className="tm-file-subline">
+                    {parentDir && <span className="tm-subtle tm-path-start" title={parentDir}><bdi>{parentDir}</bdi></span>}
+                    {origin && <span className="tm-origin-tag">{origin.role === "user" ? "You" : "Agent"}</span>}
+                  </span>}
                 </span>
                 {info && <span className="tm-subtle tm-details">{sizeLabel(info.size)}<br />{dateLabel.format(info.modified)}</span>}
               </button>
@@ -948,8 +1522,8 @@ function Materials({ threadId }: { threadId: string }) {
           preview: openLightbox,
           previewLabel: "Open full size",
           openInFilePreview: storageTarget ? () => openFile(image) : undefined,
-          goToMessage: () => goToFileMessage(image, image.origin),
-          searching: findingOrigin || (!image.origin && (loadingOlder || loadingHistory)),
+          goToMessage: () => void goToFileMessage(image, image.origin),
+          searching: findingOrigin || (!image.origin && loadingOlder),
         };
         const subline = image.info
           ? sizeLabel(image.info.size)
@@ -958,7 +1532,7 @@ function Materials({ threadId }: { threadId: string }) {
             : undefined;
         return <FileContextMenu key={image.path} spec={spec}>
           <article className="tm-card">
-            <button className="tm-card-preview" type="button" aria-label={"Open " + image.name} title={image.name} onClick={openLightbox}>
+            <button className="tm-card-preview" data-tm-focusable="" type="button" aria-label={"Open " + image.name} title={image.name} onClick={openLightbox}>
               <Thumbnail key={image.src} src={image.src} />
             </button>
             <div className="tm-card-bar">
@@ -978,26 +1552,33 @@ function Materials({ threadId }: { threadId: string }) {
         <CommandCard key={command.seq + ":" + command.index} command={command} threadId={threadId} />)}
     </div>
 
-    {(originStatus || history?.cursor || storageTruncated || (!noData && (error || historyError))) &&
+    {showFooter &&
       <div className="tm-footer">
         {originStatus && <span role="status">{originStatus}</span>}
-        {findingOrigin && <button type="button" className="tm-action" onClick={cancelHistoryRead}>Cancel</button>}
-        {storageTruncated && <span>Showing the first {stored.files.length} files</span>}
-        {error && !noData && <span className="tm-footer-error" role="alert">
-          <span>Couldn't refresh the list</span>
+        {findingOrigin && <button type="button" className="tm-action" onClick={cancelOriginSearch}>Cancel</button>}
+        {!fromHistory && snapshot?.truncated && <span>Showing the first {allFiles.length} files</span>}
+        {queryError && !noData && <span className="tm-footer-error" role="alert">
+          <span>Couldn't refresh materials</span>
           <button type="button" className="tm-action" onClick={() => void refresh()}>Retry</button>
         </span>}
-        {!fromHistory && !error && historyError && <span className="tm-footer-error" role="alert">
-          <span>Couldn't load messages</span>
-          <button type="button" className="tm-action" onClick={() => void refreshHistory(false)}>Retry</button>
+        {!queryError && !fromHistory && storageError && !noData && <span className="tm-footer-error" role="alert">
+          <span>Couldn't list storage files</span>
+          <button type="button" className="tm-action" onClick={() => void refresh()}>Retry</button>
         </span>}
-        {!findingOrigin && history?.cursor && <>
-          <span>{olderError ? "Couldn't load earlier messages" : "Messages loaded: " + history.messages.length}</span>
-          <button type="button" className="tm-action" disabled={loadingOlder || loadingHistory} onClick={() => void loadOlder()}>
+        {!queryError && historyError && !noData && <span className="tm-footer-error" role="alert">
+          <span>Couldn't load messages</span>
+          <button type="button" className="tm-action" onClick={() => void refresh()}>Retry</button>
+        </span>}
+        {!findingOrigin && hasMore && <>
+          <span>{olderError ? "Couldn't load earlier messages" : `Indexed ${snapshot?.messageCount ?? 0} messages`}</span>
+          <button type="button" className="tm-action" disabled={loadingOlder} onClick={() => void loadEarlierMessages()}>
             {loadingOlder ? "Loading…" : "Load earlier messages"}
           </button>
         </>}
+        {!findingOrigin && !hasMore && historyTruncated &&
+          <span>Indexed latest {snapshot?.messageCount ?? 0} messages (limit reached)</span>}
       </div>}
+
     {activeLightbox && <ImageLightbox
       imageAlt={activeLightbox.name}
       imageSrc={activeLightbox.src}

@@ -1,15 +1,9 @@
 import remarkGfm from "remark-gfm";
 import remarkParse from "remark-parse";
 import { unified } from "unified";
-import { isServicePath, isWindowsRoot, relativeFilePath } from "./paths.js";
+import { extension, imageFormats, isServicePath, isWindowsRoot, relativeFilePath, storageImageUrl } from "./paths.js";
 
-export const imageFormats = new Set(["apng", "avif", "bmp", "gif", "ico", "jpeg", "jpg", "png", "svg", "webp"]);
-export const extension = (name: string) => {
-  const dot = name.lastIndexOf(".");
-  return dot > 0 ? name.slice(dot + 1).toLowerCase() : "";
-};
-export const storageImageUrl = (threadId: string, path: string) =>
-  "/api/v1/threads/" + encodeURIComponent(threadId) + "/thread-storage/files/" + path.split("/").map(encodeURIComponent).join("/");
+export { extension, imageFormats, storageImageUrl };
 
 export interface MessageOrigin {
   seq: number;
@@ -24,6 +18,11 @@ export interface ThreadLink extends MessageOrigin {
 
 export interface AggregatedThreadLink extends ThreadLink {
   count: number;
+  seqs: number[];
+}
+
+export interface FileOriginEntry extends MessageOrigin {
+  seqs: number[];
 }
 
 export interface HistoryCursor {
@@ -74,12 +73,11 @@ export function mergeHistoryPage(prev: HistoryState | null, page: HistoryState):
 export async function readHeadHistory(
   fetchPage: (cursor: HistoryCursor | null) => Promise<HistoryState>,
   prev: HistoryState | null,
-  replace: boolean,
   signal?: AbortSignal,
   maxBridgePages = 10,
 ): Promise<HistoryState> {
   let head = await fetchPage(null);
-  if (signal?.aborted || replace || !prev?.messages.length) return head;
+  if (signal?.aborted || !prev?.messages.length) return head;
   const prevMax = historySeqBounds(prev.messages)!.max;
   let steps = 0;
   while (head.cursor && steps < maxBridgePages) {
@@ -339,26 +337,31 @@ export function messageLinks(message: ThreadMessage): ThreadLink[] {
 }
 
 export function threadLinks(messages: readonly ThreadMessage[]): AggregatedThreadLink[] {
-  const byUrl = new Map<string, AggregatedThreadLink>();
+  const byUrl = new Map<string, { link: ThreadLink; count: number; seqs: Set<number> }>();
   for (const message of messages) {
     for (const link of messageLinks(message)) {
       const existing = byUrl.get(link.url);
       if (!existing) {
-        byUrl.set(link.url, { ...link, count: 1 });
+        byUrl.set(link.url, { link, count: 1, seqs: new Set([link.seq]) });
         continue;
       }
-      const newer = link.seq >= existing.seq;
+      existing.seqs.add(link.seq);
+      existing.count += 1;
+      const newer = link.seq >= existing.link.seq;
       const preferredTitle = newer
-        ? (link.title !== link.url ? link.title : existing.title)
-        : (existing.title !== existing.url ? existing.title : link.title);
-      byUrl.set(link.url, {
-        ...(newer ? link : existing),
+        ? (link.title !== link.url ? link.title : existing.link.title)
+        : (existing.link.title !== existing.link.url ? existing.link.title : link.title);
+      existing.link = {
+        ...(newer ? link : existing.link),
         title: preferredTitle,
-        count: existing.count + 1,
-      });
+      };
     }
   }
-  return [...byUrl.values()];
+  return [...byUrl.values()].map(({ link, count, seqs }) => ({
+    ...link,
+    count,
+    seqs: [...seqs].sort((a, b) => a - b),
+  }));
 }
 
 function linkDefinitions(tree: MarkdownNode): Map<string, string> {
@@ -378,28 +381,35 @@ const shellLanguages = new Set([
 const transcriptLanguages = new Set(["console", "shell-session"]);
 const shellPrompt = /^[ \t]*(?:[$%][ \t]+|PS(?: [^>]+)?>[ \t]*|[a-z]:[\\/][^>]*>[ \t]*)/iu;
 
+export type ShellKind = "posix" | "powershell" | "cmd";
+
 export interface ThreadCommand extends MessageOrigin {
   code: string;
   language: string;
+  shell: ShellKind;
   index: number;
 }
 
-function hasLineContinuation(line: string, style: "posix" | "ps" | "cmd"): boolean {
-  if (style === "ps") return /`[ \t]*$/u.test(line);
+function defaultShellForLanguage(language: string): ShellKind {
+  if (language === "powershell" || language === "pwsh" || language === "ps1") return "powershell";
+  if (language === "cmd" || language === "bat" || language === "batch") return "cmd";
+  return "posix";
+}
+
+function hasLineContinuation(line: string, style: ShellKind): boolean {
+  if (style === "powershell") return /`[ \t]*$/u.test(line);
   if (style === "cmd") return /\^[ \t]*$/u.test(line);
   return /(?:^|[^\\])(?:\\\\)*\\[ \t]*$/u.test(line);
 }
 
-function extractShellCommands(value: string, language: string, transcript: boolean): string {
+function extractShellCommands(value: string, language: string, transcript: boolean): { code: string; shell: ShellKind } {
   const lines = value.split("\n");
   const firstLine = lines.find(line => line.trim()) ?? "";
-  if (!transcript && !shellPrompt.test(firstLine)) return value;
+  let style: ShellKind = defaultShellForLanguage(language);
+  if (!transcript && !shellPrompt.test(firstLine)) return { code: value, shell: style };
   const extracted: string[] = [];
   let continuing = false;
-  let style: "posix" | "ps" | "cmd" =
-    language === "powershell" || language === "pwsh" || language === "ps1" ? "ps"
-      : language === "cmd" || language === "bat" || language === "batch" ? "cmd"
-      : "posix";
+  let detectedShell: ShellKind | null = null;
   for (const line of lines) {
     if (continuing) {
       const nextLine = transcript ? line.replace(/^[ \t]*>{1,2}[ \t]?/u, "") : line;
@@ -410,13 +420,21 @@ function extractShellCommands(value: string, language: string, transcript: boole
     const match = shellPrompt.exec(line);
     if (!match) continue;
     const prefix = match[0].trimStart();
-    if (/^ps/iu.test(prefix)) style = "ps";
-    else if (/^[a-z]:/iu.test(prefix)) style = "cmd";
+    if (/^ps/iu.test(prefix)) {
+      style = "powershell";
+      detectedShell ??= "powershell";
+    } else if (/^[a-z]:/iu.test(prefix)) {
+      style = "cmd";
+      detectedShell ??= "cmd";
+    } else {
+      style = "posix";
+      detectedShell ??= "posix";
+    }
     const stripped = line.slice(match[0].length);
     extracted.push(stripped);
     continuing = hasLineContinuation(stripped, style);
   }
-  return extracted.join("\n");
+  return { code: extracted.join("\n"), shell: detectedShell ?? style };
 }
 
 export function messageCommands(message: ThreadMessage): ThreadCommand[] {
@@ -428,19 +446,36 @@ export function messageCommands(message: ThreadMessage): ThreadCommand[] {
     const language = node.lang.toLowerCase();
     const transcript = transcriptLanguages.has(language);
     if (!transcript && !shellLanguages.has(language)) return;
-    const code = extractShellCommands(node.value, language, transcript);
-    if (code.trim()) commands.push({ seq: message.seq, date: message.date, role: message.role, code, language, index: commands.length });
+    const { code, shell } = extractShellCommands(node.value, language, transcript);
+    if (code.trim()) commands.push({ seq: message.seq, date: message.date, role: message.role, code, language, shell, index: commands.length });
   });
   return commands;
 }
 
 const mentionTokens = /"([^"\n]+)"|'([^'\n]+)'|«([^»\n]+)»|\$\{(?:env:)?BB_THREAD_STORAGE\}[\\/][^\s()[\]{}<>"'«»`|,;=]+|[^\s()[\]{}<>"'«»`|,;=]+/giu;
 
+function parseAllowedOrigins(allowedOrigins?: string | readonly string[]): Set<string> {
+  const list = allowedOrigins === undefined
+    ? (typeof globalThis.location?.origin === "string" ? [globalThis.location.origin] : [])
+    : typeof allowedOrigins === "string" ? [allowedOrigins] : allowedOrigins;
+  const set = new Set<string>();
+  for (const candidate of list) {
+    if (!candidate) continue;
+    try {
+      const parsed = new URL(candidate);
+      if (parsed.protocol === "http:" || parsed.protocol === "https:") set.add(parsed.origin);
+    } catch {
+      // Ignore malformed origins.
+    }
+  }
+  return set;
+}
+
 export function storageOrigins(
-  messages: ThreadMessage[], files: Set<string>, storageRoot: string, threadId: string, appOrigin?: string,
-): Map<string, MessageOrigin> {
-  const origins = new Map<string, MessageOrigin>();
-  if (!files.size) return origins;
+  messages: ThreadMessage[], files: Set<string>, storageRoot: string, threadId: string, allowedOrigins?: string | readonly string[],
+): Map<string, FileOriginEntry> {
+  const origins = new Map<string, { origin: MessageOrigin; seqs: Set<number> }>();
+  if (!files.size) return new Map();
   const root = storagePrefix(storageRoot);
   const tildeRoot = root.replace(/^\/(?:Users|home)\/[^/]+\//u, "~/");
   const hasTildeRoot = tildeRoot !== root;
@@ -455,7 +490,7 @@ export function storageOrigins(
     byName.set(name, byName.has(name) ? null : path);
   }
   const fileRoute = storageImageUrl(threadId, "");
-  const allowedOrigin = appOrigin ?? (typeof globalThis.location?.origin === "string" ? globalThis.location.origin : "");
+  const allowedOriginSet = parseAllowedOrigins(allowedOrigins);
   const storageVariable = /^(?:\$(?:env:)?BB_THREAD_STORAGE|\$\{(?:env:)?BB_THREAD_STORAGE\}|%BB_THREAD_STORAGE%)\//iu;
 
   function resolveMention(source: string, kind: "attachment" | "link" | "code" | "text" | "work"): string | undefined {
@@ -464,7 +499,7 @@ export function storageOrigins(
     if (/^https?:\/\//iu.test(candidate)) {
       try {
         const parsed = new URL(candidate);
-        if (!allowedOrigin || parsed.origin !== allowedOrigin || !parsed.pathname.startsWith(fileRoute)) {
+        if (!allowedOriginSet.has(parsed.origin) || !parsed.pathname.startsWith(fileRoute)) {
           return undefined;
         }
         candidate = parsed.pathname;
@@ -527,9 +562,14 @@ export function storageOrigins(
     const { attachments, seq, date, role } = message;
     const record = (path: string | undefined) => {
       if (!path) return;
-      const prev = origins.get(path);
-      if (!prev || seq > prev.seq) {
-        origins.set(path, { seq, date, role });
+      const existing = origins.get(path);
+      if (!existing) {
+        origins.set(path, { origin: { seq, date, role }, seqs: new Set([seq]) });
+        return;
+      }
+      existing.seqs.add(seq);
+      if (seq > existing.origin.seq) {
+        existing.origin = { seq, date, role };
       }
     };
     for (const source of [
@@ -566,7 +606,10 @@ export function storageOrigins(
       else scanTokens(ref, record, "work");
     }
   }
-  return origins;
+  return new Map([...origins.entries()].map(([path, { origin, seqs }]) => [
+    path,
+    { ...origin, seqs: [...seqs].sort((a, b) => a - b) },
+  ]));
 }
 
 function storagePrefix(root: string): string {
@@ -607,12 +650,13 @@ function relativeToRoot(path: string, root: string, caseInsensitive: boolean): s
 export interface AttachmentImage extends MessageOrigin {
   name: string;
   url: string;
+  seqs: number[];
 }
 
 export function attachmentImages(
   messages: ThreadMessage[], projectId: string | null, threadId: string, storagePaths: Set<string>, storageRoot: string,
 ): AttachmentImage[] {
-  const images = new Map<string, AttachmentImage>();
+  const images = new Map<string, { image: Omit<AttachmentImage, "seqs">; seqs: Set<number> }>();
   const projectPrefix = projectId && "/api/v1/projects/" + encodeURIComponent(projectId) + "/attachments/content?path=";
   const hostPrefix = "/api/v1/threads/" + encodeURIComponent(threadId) + "/host-files/";
   const root = storagePrefix(storageRoot);
@@ -633,12 +677,21 @@ export function attachmentImages(
       const url = relPath && projectPrefix ? projectPrefix + encodeURIComponent(relPath)
         : isAbsolute ? hostPrefix + encodeHostFilePath(source) : null;
       if (!url) continue;
-      const old = images.get(url);
-      if (!old || message.seq > old.seq) {
+      const existing = images.get(url);
+      if (!existing) {
         const { seq, date, role } = message;
-        images.set(url, { seq, date, role, url, name: normalized.split("/").at(-1)! });
+        images.set(url, { image: { seq, date, role, url, name: normalized.split("/").at(-1)! }, seqs: new Set([seq]) });
+        continue;
+      }
+      existing.seqs.add(message.seq);
+      if (message.seq > existing.image.seq) {
+        const { seq, date, role } = message;
+        existing.image = { seq, date, role, url, name: normalized.split("/").at(-1)! };
       }
     }
   }
-  return [...images.values()];
+  return [...images.values()].map(({ image, seqs }) => ({
+    ...image,
+    seqs: [...seqs].sort((a, b) => a - b),
+  }));
 }

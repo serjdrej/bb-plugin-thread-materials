@@ -1,11 +1,13 @@
+import { useMemo } from "react";
 import {
   definePluginApp,
   experimental_lazy,
-  experimental_useConversationOutline,
-  experimental_useThreadStorageFiles,
+  experimental_THREAD_INFO_SECTION_GROUPS,
+  experimental_useRpcQuery,
   type ExperimentalThreadContextSegmentInput,
 } from "@get-bb/plugin-sdk/app";
-import { isServicePath, relativeFilePath } from "./paths.js";
+import { requestMaterialsTarget } from "./materials-target.js";
+import { materialsRpc } from "./rpc.js";
 import "./app.css";
 
 const materialsTab = { id: "materials", context: { kind: "thread" }, availability: "action" } as const;
@@ -14,20 +16,33 @@ const MaterialsContextRow = experimental_lazy(() => import("./MaterialsContextRo
 const MaterialsContextBanner = experimental_lazy(() =>
   import("./MaterialsContextRow.js").then(module => ({ default: module.MaterialsContextBanner })),
 );
+const MaterialsInfoSection = experimental_lazy(() =>
+  import("./MaterialsContextRow.js").then(module => ({ default: module.MaterialsInfoSection })),
+);
+
+const emptySeqs: ReadonlySet<number> = new Set();
 
 function useMaterialsBannerVisible({ threadId }: ExperimentalThreadContextSegmentInput): boolean {
-  const storage = experimental_useThreadStorageFiles(threadId);
-  const userOutline = experimental_useConversationOutline(threadId, "user");
-  if (storage.status === "ready") {
-    if (storage.files.length >= 1000) return true;
-    for (const file of storage.files) {
-      const normalized = relativeFilePath(file.path);
-      if (normalized && !isServicePath(normalized)) return true;
-    }
-  }
-  return userOutline.items.some(
-    item => item.attachmentSummary !== null && (item.attachmentSummary.imageCount > 0 || item.attachmentSummary.fileCount > 0),
-  );
+  const input = useMemo(() => ({ threadId }), [threadId]);
+  const query = experimental_useRpcQuery({
+    contract: materialsRpc,
+    method: "listMaterials",
+    input,
+  });
+  const data = query.data;
+  if (!data) return false;
+  return data.files.length > 0 || data.attachments.length > 0 || data.links.length > 0 || data.commands.length > 0;
+}
+
+function useMessageMaterialSeqs({ threadId }: { threadId: string }): ReadonlySet<number> {
+  const input = useMemo(() => ({ threadId }), [threadId]);
+  const query = experimental_useRpcQuery({
+    contract: materialsRpc,
+    method: "listMaterials",
+    input,
+  });
+  const seqs = query.data?.messageSeqs;
+  return useMemo(() => (seqs?.length ? new Set(seqs) : emptySeqs), [seqs]);
 }
 
 export default definePluginApp(app => {
@@ -50,6 +65,35 @@ export default definePluginApp(app => {
       useVisible: useMaterialsBannerVisible,
     },
     card: { row: MaterialsContextRow },
+  });
+
+  app.slots.experimental_threadInfoSection({
+    id: "materials-summary",
+    group: experimental_THREAD_INFO_SECTION_GROUPS.storage,
+    order: 20,
+    component: MaterialsInfoSection,
+  });
+
+  app.slots.messageAction({
+    id: "show-materials",
+    title: "Show materials",
+    icon: "FolderOpen",
+    experimental_surfaces: ["thread-view"],
+    experimental_placement: "menu",
+    experimental_useData: useMessageMaterialSeqs,
+    experimental_item: ({ message, data, panel }) => {
+      const seq = message.experimental_messageSeq;
+      if (seq == null || !data.has(seq)) return null;
+      return {
+        label: "Show materials",
+        icon: "FolderOpen",
+        run: () => {
+          if (panel.openTab({ tab: materialsTab })) {
+            requestMaterialsTarget(message.threadId, { messageSeq: seq });
+          }
+        },
+      };
+    },
   });
 
   app.commands.register({

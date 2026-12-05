@@ -101,7 +101,7 @@ describe("history merge and bridging", () => {
     const bridged = await readHeadHistory(async cursor => {
       calls.push(cursor);
       return pages.get(cursor?.anchorId ?? null)!;
-    }, prev, false);
+    }, prev);
     const merged = mergeHistoryPage(prev, bridged);
     expect(calls.map(c => c?.anchorId ?? null)).toEqual([null, "c4", "c2"]);
     expect(merged.messages.map(m => m.seq)).toEqual([1, 2, 3, 4, 5, 6]);
@@ -117,7 +117,7 @@ describe("history merge and bridging", () => {
       [null, { messages: [], cursor: { anchorId: "c2", anchorSeq: 2 } }],
       ["c2", { messages: [makeMsg(2)], cursor: { anchorId: "c1", anchorSeq: 1 } }],
     ]);
-    const bridged = await readHeadHistory(async cursor => pages.get(cursor?.anchorId ?? null)!, prev, false);
+    const bridged = await readHeadHistory(async cursor => pages.get(cursor?.anchorId ?? null)!, prev);
     const merged = mergeHistoryPage(prev, bridged);
     expect(merged.messages.map(m => m.seq)).toEqual([1, 2]);
     expect(merged.cursor).toEqual(prev.cursor);
@@ -220,10 +220,56 @@ describe("threadMessages and storageOrigins", () => {
     ], "t1");
 
     const files = new Set(["report.md", "nested/image.png", "same.txt"]);
-    const origins = storageOrigins(messages, files, root, "t1", "https://bb.example");
+    const origins = storageOrigins(messages, files, root, "t1", ["https://bb.example", "http://127.0.0.1:38886"]);
     expect(origins.get("report.md")?.seq).toBe(10);
+    expect(origins.get("report.md")?.seqs).toEqual([10]);
     expect(origins.get("nested/image.png")?.seq).toBe(30);
     expect(origins.get("same.txt")?.seq).toBe(40);
+  });
+
+  it("tracks all mention seqs for repeated storage files and attachment images while keeping latest origin", () => {
+    const messages = threadMessages([
+      {
+        kind: "conversation",
+        threadId: "t1",
+        role: "user",
+        messageSeq: 1,
+        text: "Uploaded report.md",
+        createdAt: 1000,
+        attachments: {
+          localFilePaths: [`${root}/report.md`],
+          localImagePaths: ["/Users/dev/Desktop/shot.png"],
+        },
+      },
+      {
+        kind: "conversation",
+        threadId: "t1",
+        role: "assistant",
+        messageSeq: 4,
+        text: "Updated `report.md`",
+        createdAt: 4000,
+        attachments: {
+          localFilePaths: [],
+          localImagePaths: ["/Users/dev/Desktop/shot.png"],
+        },
+      },
+    ], "t1");
+
+    const origins = storageOrigins(messages, new Set(["report.md"]), root, "t1", ["https://bb.example"]);
+    expect(origins.get("report.md")).toEqual({
+      seq: 4,
+      date: 4000,
+      role: "assistant",
+      seqs: [1, 4],
+    });
+
+    const imgs = attachmentImages(messages, "proj_1", "t1", new Set(["report.md"]), root);
+    expect(imgs).toHaveLength(1);
+    expect(imgs[0]).toMatchObject({
+      name: "shot.png",
+      seq: 4,
+      seqs: [1, 4],
+    });
   });
 
   it("keeps leading whitespace distinct on structured attachments and requires explicit paths for duplicate basenames", () => {
@@ -344,7 +390,41 @@ describe("links, commands, and attachment images", () => {
       seq: 2,
       role: "assistant",
       count: 2,
+      seqs: [1, 2],
     });
+  });
+
+  it("detects powershell and cmd prompts inside console and shell-session blocks", () => {
+    const messages = threadMessages([
+      {
+        kind: "conversation",
+        threadId: "t1",
+        role: "assistant",
+        messageSeq: 1,
+        createdAt: 1000,
+        text: [
+          "```console",
+          "PS C:\\app> Get-ChildItem",
+          "Directory: C:\\app",
+          "```",
+          "```shell-session",
+          "C:\\app> dir /b",
+          "file.txt",
+          "```",
+          "```console",
+          "$ ls -la",
+          "total 0",
+          "```",
+        ].join("\n"),
+      },
+    ], "t1");
+
+    const cmds = messageCommands(messages[0]!);
+    expect(cmds.map(cmd => ({ language: cmd.language, shell: cmd.shell, code: cmd.code }))).toEqual([
+      { language: "console", shell: "powershell", code: "Get-ChildItem" },
+      { language: "shell-session", shell: "cmd", code: "dir /b" },
+      { language: "console", shell: "posix", code: "ls -la" },
+    ]);
   });
 
   it("preserves multiline shell continuations when stripping prompts", () => {

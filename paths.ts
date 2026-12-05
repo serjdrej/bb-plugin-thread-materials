@@ -5,6 +5,17 @@ export const excludedMaterialNames = [
 
 const excludedNames = new Set(excludedMaterialNames.map(name => name.toLowerCase()));
 
+export const imageFormats = new Set(["apng", "avif", "bmp", "gif", "ico", "jpeg", "jpg", "png", "svg", "webp"]);
+
+export function extension(name: string): string {
+  const dot = name.lastIndexOf(".");
+  return dot > 0 ? name.slice(dot + 1).toLowerCase() : "";
+}
+
+export function storageImageUrl(threadId: string, path: string): string {
+  return "/api/v1/threads/" + encodeURIComponent(threadId) + "/thread-storage/files/" + path.split("/").map(encodeURIComponent).join("/");
+}
+
 export function isWindowsRoot(root: string): boolean {
   return /^[a-z]:(?:[\\/]|$)|^[\\/]{2}[^\\/]+[\\/]+[^\\/]+/iu.test(root);
 }
