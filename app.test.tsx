@@ -300,6 +300,29 @@ describe("Thread Materials app v0.3.0", () => {
     expect(document.activeElement).toBe(secondBtn);
     fireEvent.keyDown(secondBtn, { key: "k" });
     expect(document.activeElement).toBe(firstBtn);
+
+    // Opened-by-Materials confirmation survives remount when switching away from Materials and back!
+    cleanup();
+    const remounted = renderSlot(threadTabSlot(app), { threadId: "thr_1", environment: null }, {
+      experimental_rpcContract: materialsRpc,
+      experimental_panelTabs: {
+        open: true,
+        selectedKey: "tab-rel-unconfirmed",
+        tabs: [{
+          key: "tab-rel-unconfirmed",
+          title: "c.1",
+          status: null,
+          closable: true,
+          detail: { kind: "file", path: "c.1" },
+        }],
+      },
+      rpc: {
+        listMaterials: () => makeSnapshot({ files: [{ path: "c.1", name: "c.1" }] }),
+        fileMetadata: () => [{ path: "c.1", size: 500, modified: 1700000000000 }],
+      },
+    });
+    await remounted.findByText("c.1");
+    expect(remounted.getByText("Open")).not.toBeNull();
   });
 
   it("closes ContextMenu locally without global Escape, preserves Cmd-click on Go to message, filters console PowerShell, and scopes cross-tab hints by target filters", async () => {

@@ -30,7 +30,8 @@ import {
   type ExperimentalThreadTabProps,
 } from "@get-bb/plugin-sdk/app";
 import {
-  consumeMaterialsTarget, useMaterialsTarget, type MaterialsView,
+  consumeMaterialsTarget, pruneMaterialsOpenedFiles, recordMaterialsOpenedFile,
+  useMaterialsOpenedFiles, useMaterialsTarget, type MaterialsView,
 } from "./materials-target.js";
 import { extension, imageFormats, isWindowsRoot, storageImageUrl } from "./paths.js";
 import {
@@ -629,7 +630,7 @@ function Materials({ threadId }: { threadId: string }) {
   const originRequestIdRef = useRef(0);
   const originAbortRef = useRef<AbortController | null>(null);
   const [manualRefreshCount, setManualRefreshCount] = useState(0);
-  const [openedByMaterials, setOpenedByMaterials] = useState<ReadonlySet<string>>(() => new Set());
+  const openedByMaterials = useMaterialsOpenedFiles(threadId);
   const [skeletonReady, setSkeletonReady] = useState(false);
 
   const cancelOriginSearch = useCallback(() => {
@@ -739,22 +740,19 @@ function Materials({ threadId }: { threadId: string }) {
     return normalizedRoot + sep + (sep === "\\" ? path.replaceAll("/", "\\") : path);
   }, [storageRoot]);
 
+  const prevOpenFilePathsRef = useRef<ReadonlySet<string>>(openFilePaths);
   useEffect(() => {
-    if (openedByMaterials.size === 0) return;
-    setOpenedByMaterials(prev => {
-      let changed = false;
-      const next = new Set<string>();
-      for (const path of prev) {
-        const fullKey = storageRoot ? normalizePanelPath(storageFullPath(path)) : null;
-        if (openFilePaths.has(normalizePanelPath(path)) || (fullKey !== null && openFilePaths.has(fullKey))) {
-          next.add(path);
-        } else {
-          changed = true;
-        }
-      }
-      return changed ? next : prev;
+    const prevOpen = prevOpenFilePathsRef.current;
+    prevOpenFilePathsRef.current = openFilePaths;
+    if (prevOpen === openFilePaths || openedByMaterials.size === 0) return;
+    pruneMaterialsOpenedFiles(threadId, path => {
+      const relKey = normalizePanelPath(path);
+      const fullKey = storageRoot ? normalizePanelPath(storageFullPath(path)) : null;
+      const wasOpen = prevOpen.has(relKey) || (fullKey !== null && prevOpen.has(fullKey));
+      const isOpen = openFilePaths.has(relKey) || (fullKey !== null && openFilePaths.has(fullKey));
+      return isOpen || !wasOpen;
     });
-  }, [openFilePaths, openedByMaterials.size, storageRoot, storageFullPath, normalizePanelPath]);
+  }, [threadId, openFilePaths, openedByMaterials.size, storageRoot, storageFullPath, normalizePanelPath]);
 
   const isFileOpenInPanel = useCallback((path: string) => {
     if (openFilePaths.size === 0) return false;
@@ -880,7 +878,7 @@ function Materials({ threadId }: { threadId: string }) {
       location: null,
     });
     if (opened) {
-      setOpenedByMaterials(prev => (prev.has(file.path) ? prev : new Set([...prev, file.path])));
+      recordMaterialsOpenedFile(threadId, file.path);
     } else {
       toast.error("Couldn't open preview for " + file.name);
     }

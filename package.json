@@ -1,6 +1,6 @@
 {
   "name": "bb-plugin-thread-materials-panel",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "license": "MIT",
   "private": true,
   "type": "module",
@@ -32,6 +32,12 @@
     "secondaryCategories": [
       "file-viewers-and-editors",
       "utilities"
+    ],
+    "screenshots": [
+      "./screenshots/files-panel.png",
+      "./screenshots/images-gallery.png",
+      "./screenshots/links-panel.png",
+      "./screenshots/commands-viewer.png"
     ]
   },
   "scripts": {
