@@ -122,6 +122,11 @@ interface HistoryRow {
   path?: string | null;
   cmd?: string | null;
   command?: string;
+  status?: string | null;
+  approvalStatus?: string | null;
+  exitCode?: number | null;
+  cwd?: string | null;
+  description?: string | null;
   change?: { path?: string; movePath?: string | null } | null;
   activityIntents?: readonly { type?: string; path?: string | null }[] | null;
   toolArgs?: unknown;
@@ -130,12 +135,25 @@ interface HistoryRow {
   childRows?: HistoryRow[] | null;
 }
 
+export type CommandSource = "suggested" | "executed";
+export type CommandStatus = "completed" | "error" | "interrupted" | "pending";
+
+interface ExecutedCommandRecord {
+  code: string;
+  date: number;
+  cwd: string | null;
+  exitCode: number | null;
+  status?: CommandStatus;
+  description: string | null;
+}
+
 export interface ThreadMessage extends MessageOrigin {
   content: MarkdownNode;
   attachments: ConversationAttachments | null;
   storageMentionPaths?: string[];
   workWriteRefs?: string[];
   workReadRefs?: string[];
+  executedCommands?: ExecutedCommandRecord[];
 }
 
 function collectJsonStrings(value: unknown, output: string[], depth = 0): void {
@@ -244,7 +262,12 @@ export function threadMessages(rows: HistoryRow[], threadId: string): ThreadMess
     const { row, turnId } = flat[index]!;
     if (row.kind !== "work") continue;
     const refs = extractWorkRefs(row);
-    if (!refs.write.length && !refs.read.length) continue;
+    const execCode = row.workKind === "command" &&
+      row.approvalStatus !== "denied" &&
+      row.approvalStatus !== "waiting_for_approval"
+      ? row.command?.trim() ?? ""
+      : "";
+    if (!refs.write.length && !refs.read.length && !execCode) continue;
     let target: ThreadMessage | undefined;
     if (turnId) {
       const candidates = turnMessages.get(turnId);
@@ -288,6 +311,20 @@ export function threadMessages(rows: HistoryRow[], threadId: string): ThreadMess
     if (!target) continue;
     if (refs.write.length) (target.workWriteRefs ??= []).push(...refs.write);
     if (refs.read.length) (target.workReadRefs ??= []).push(...refs.read);
+    if (execCode) {
+      const status: CommandStatus | undefined =
+        row.status === "completed" || row.status === "error" || row.status === "interrupted" || row.status === "pending"
+          ? row.status
+          : undefined;
+      (target.executedCommands ??= []).push({
+        code: execCode,
+        date: row.createdAt,
+        cwd: row.cwd ?? null,
+        exitCode: typeof row.exitCode === "number" && Number.isInteger(row.exitCode) ? row.exitCode : null,
+        ...(status ? { status } : {}),
+        description: row.description?.trim() || null,
+      });
+    }
   }
 
   return messages;
@@ -387,7 +424,28 @@ export interface ThreadCommand extends MessageOrigin {
   code: string;
   language: string;
   shell: ShellKind;
+  source: CommandSource;
+  exitCode?: number | null;
+  status?: CommandStatus;
+  description?: string | null;
   index: number;
+}
+
+function inferExecutedShell(command: string, cwd: string | null): { shell: ShellKind; language: string } {
+  const trimmed = command.trimStart();
+  if (/^(?:pwsh|powershell)(?:\.exe)?(?:\s|$)/iu.test(trimmed)) {
+    return { shell: "powershell", language: "powershell" };
+  }
+  if (/^cmd(?:\.exe)?\s+\/[ck]\b/iu.test(trimmed)) {
+    return { shell: "cmd", language: "cmd" };
+  }
+  if (/^(?:Get|Set|Invoke|Test|New|Remove|Select|Write|Start|Stop|Import|Export|Format|Where|ForEach)-[A-Z][A-Za-z]+\b/u.test(trimmed)) {
+    return { shell: "powershell", language: "powershell" };
+  }
+  if (cwd && isWindowsRoot(cwd) && /^(?:dir|type|copy|xcopy|robocopy|where|setx|cls)\b/iu.test(trimmed)) {
+    return { shell: "cmd", language: "cmd" };
+  }
+  return { shell: "posix", language: "bash" };
 }
 
 function defaultShellForLanguage(language: string): ShellKind {
@@ -438,17 +496,45 @@ function extractShellCommands(value: string, language: string, transcript: boole
 }
 
 export function messageCommands(message: ThreadMessage): ThreadCommand[] {
-  if (message.role !== "assistant") return [];
   const commands: ThreadCommand[] = [];
-  visit(message.content, node => {
-    if (node.type === "blockquote") return false;
-    if (node.type !== "code" || !node.lang || !node.value) return;
-    const language = node.lang.toLowerCase();
-    const transcript = transcriptLanguages.has(language);
-    if (!transcript && !shellLanguages.has(language)) return;
-    const { code, shell } = extractShellCommands(node.value, language, transcript);
-    if (code.trim()) commands.push({ seq: message.seq, date: message.date, role: message.role, code, language, shell, index: commands.length });
-  });
+  if (message.role === "assistant") {
+    visit(message.content, node => {
+      if (node.type === "blockquote") return false;
+      if (node.type !== "code" || !node.lang || !node.value) return;
+      const language = node.lang.toLowerCase();
+      const transcript = transcriptLanguages.has(language);
+      if (!transcript && !shellLanguages.has(language)) return;
+      const { code, shell } = extractShellCommands(node.value, language, transcript);
+      if (code.trim()) {
+        commands.push({
+          seq: message.seq,
+          date: message.date,
+          role: message.role,
+          code,
+          language,
+          shell,
+          source: "suggested",
+          index: commands.length,
+        });
+      }
+    });
+  }
+  for (const exec of message.executedCommands ?? []) {
+    const { shell, language } = inferExecutedShell(exec.code, exec.cwd);
+    commands.push({
+      seq: message.seq,
+      date: exec.date || message.date,
+      role: "assistant",
+      code: exec.code,
+      language,
+      shell,
+      source: "executed",
+      exitCode: exec.exitCode,
+      ...(exec.status ? { status: exec.status } : {}),
+      ...(exec.description ? { description: exec.description } : {}),
+      index: commands.length,
+    });
+  }
   return commands;
 }
 

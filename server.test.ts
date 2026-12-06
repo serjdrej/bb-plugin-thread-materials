@@ -51,7 +51,7 @@ describe("server plugin", () => {
   it("passes public SDK-only import scan", () => {
     const report = experimental_scanPublicSdkOnly(packageRoot, {
       allow: [
-        /^@radix-ui\/react-(?:context-menu|dropdown-menu|popover|select)$/,
+        /^@radix-ui\/react-(?:context-menu|dialog|dropdown-menu|popover|select)$/,
         /^@testing-library\/react$/,
         /^react$/,
         /^remark-(?:gfm|parse)$/,
@@ -113,6 +113,18 @@ describe("server plugin", () => {
             "Trusted: https://bb.example/api/v1/threads/thr_1/thread-storage/files/pub.txt",
             "Untrusted: https://evil.example/api/v1/threads/thr_1/thread-storage/files/evil.txt",
           ].join("\n")),
+          {
+            kind: "work",
+            workKind: "command",
+            id: "work_cmd_1",
+            threadId: "thr_1",
+            turnId: "turn_2",
+            createdAt: 2100,
+            command: "vitest run",
+            status: "completed",
+            exitCode: 0,
+            description: "Run unit tests",
+          },
         ],
         timelinePage: { olderCursor: null },
       })
@@ -154,9 +166,16 @@ describe("server plugin", () => {
         expect.objectContaining({ url: "https://bb.example/api/v1/threads/thr_1/thread-storage/files/pub.txt", seq: 2, seqs: [2] }),
         expect.objectContaining({ url: "https://evil.example/api/v1/threads/thr_1/thread-storage/files/evil.txt", seq: 2, seqs: [2] }),
       ]);
-      expect(first.commands).toHaveLength(1);
-      expect(first.commands[0]!.code).toBe("npm test");
-      expect(first.commands[0]!.shell).toBe("posix");
+      expect(first.commands).toHaveLength(2);
+      expect(first.commands[0]).toMatchObject({ code: "npm test", shell: "posix", source: "suggested" });
+      expect(first.commands[1]).toMatchObject({
+        code: "vitest run",
+        shell: "posix",
+        source: "executed",
+        status: "completed",
+        exitCode: 0,
+        description: "Run unit tests",
+      });
       expect(first.messageSeqs).toEqual([1, 2]);
       expect(first.storageError).toBe(false);
       expect(first.historyError).toBe(false);
@@ -175,7 +194,7 @@ describe("server plugin", () => {
       expect(offlineStorage.files).toEqual([]);
       expect(offlineStorage.storageError).toBe(true);
       expect(offlineStorage.historyError).toBe(false);
-      expect(offlineStorage.commands).toHaveLength(1);
+      expect(offlineStorage.commands).toHaveLength(2);
 
       // Timeline error on a fresh thread degrades gracefully with historyError: true and files intact.
       const partial = await harness.behavior.callRpc("listMaterials", { threadId: "thr_2" }) as MaterialsSnapshot;
@@ -530,6 +549,91 @@ describe("server plugin", () => {
       expect(atLimit.messageCount).toBe(50);
       expect(atLimit.hasMore).toBe(false);
       expect(atLimit.historyTruncated).toBe(true);
+    } finally {
+      await harness.lifecycle.dispose();
+    }
+  });
+
+  it("updates pending executed commands to completed on item/completed and skips denied commands", async () => {
+    const root = "/Users/dev/.bb/thread-storage/thr_live";
+    let completed = false;
+    let threadCallback: ((event: { changes: string[]; metadata?: { eventTypes?: string[] } }) => void) | null = null;
+
+    const { bb, harness } = createFakePluginHost({
+      pluginId: "thread-materials-panel",
+      sdk: {
+        subscribe: ((args: { callback: (event: { changes: string[]; metadata?: { eventTypes?: string[] } }) => void }) => {
+          threadCallback = args.callback;
+          return () => { threadCallback = null; };
+        }) as never,
+        threads: {
+          get: async () => makeThreadResponse({ id: "thr_live", projectId: "proj_1" }),
+          storageLocation: async () => ({ hostId: "host_1", storageRootPath: root }),
+          timeline: async () => ({
+            rows: [
+              {
+                kind: "work",
+                workKind: "command",
+                id: "work_denied",
+                threadId: "thr_live",
+                turnId: "turn_1",
+                createdAt: 1000,
+                command: "rm -rf /",
+                status: "error",
+                approvalStatus: "denied",
+                exitCode: null,
+              },
+              {
+                kind: "work",
+                workKind: "command",
+                id: "work_run",
+                threadId: "thr_live",
+                turnId: "turn_1",
+                createdAt: 1001,
+                command: "npm test",
+                status: completed ? "completed" : "pending",
+                approvalStatus: null,
+                exitCode: completed ? 0 : null,
+                description: "Run tests",
+              },
+              makeRow(1, "Running tests now.", { threadId: "thr_live", turnId: "turn_1", role: "assistant" }),
+            ],
+            timelinePage: { olderCursor: null },
+          }),
+        },
+        files: {
+          list: async () => ({ files: [], truncated: false }),
+        },
+      },
+    });
+    try {
+      await plugin(bb);
+      const unwatch = harness.behavior.experimental_watchRpc("listMaterials", { input: { threadId: "thr_live" } });
+      try {
+        const before = await harness.behavior.callRpc("listMaterials", { threadId: "thr_live" }) as MaterialsSnapshot;
+        expect(before.commands).toHaveLength(1);
+        expect(before.commands[0]).toMatchObject({
+          code: "npm test",
+          source: "executed",
+          status: "pending",
+          exitCode: null,
+        });
+
+        completed = true;
+        expect(threadCallback).not.toBeNull();
+        threadCallback!({ changes: ["events-appended"], metadata: { eventTypes: ["item/completed"] } });
+
+        const after = await harness.behavior.callRpc("listMaterials", { threadId: "thr_live" }) as MaterialsSnapshot;
+        expect(after.commands).toHaveLength(1);
+        expect(after.commands[0]).toMatchObject({
+          code: "npm test",
+          source: "executed",
+          status: "completed",
+          exitCode: 0,
+        });
+      } finally {
+        unwatch();
+      }
     } finally {
       await harness.lifecycle.dispose();
     }

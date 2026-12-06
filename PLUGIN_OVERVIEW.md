@@ -14,11 +14,11 @@ Search deduplicated web links across indexed messages with repeat counts and fil
 
 ## Commands
 
-Search and copy multiline shell commands suggested by the agent, filter by Bash, PowerShell, or cmd, and use the **⋯** menu or right-click to toggle BB's syntax-highlighted source viewer, insert a snippet into chat, or jump to the original message.
+Search and copy both suggested shell commands from agent replies and executed commands run during the thread (with exit status badges), filter by source (`Suggested` / `Executed`) or shell (`Bash`, `PowerShell`, `cmd`), and use the **⋯** menu or right-click to toggle BB's syntax-highlighted source viewer, insert a snippet into chat, open a reviewed confirmation dialog to paste or run the command in BB's thread terminal, or jump to the original message.
 
-## Two-way navigation
+## Composer quick-picker & two-way navigation
 
-Choose **Show materials** from any message's **…** menu to open the panel filtered to the files, images, links, and commands from that message. Server-side indexing keeps the panel lightweight and automatically refreshes as the thread updates.
+Open **+ → Insert thread material** in the chat composer (or run **Thread Materials: Insert into prompt**, `Mod+Alt+M`) to fuzzy-search files, links, and commands and insert them directly at your cursor without leaving the prompt box. Choose **Show materials** from any message's **…** menu to open the panel filtered to the materials from that message. Server-side indexing keeps the panel lightweight and automatically refreshes as the thread updates.
 
 ## Requirements
 

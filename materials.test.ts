@@ -420,11 +420,184 @@ describe("links, commands, and attachment images", () => {
     ], "t1");
 
     const cmds = messageCommands(messages[0]!);
-    expect(cmds.map(cmd => ({ language: cmd.language, shell: cmd.shell, code: cmd.code }))).toEqual([
-      { language: "console", shell: "powershell", code: "Get-ChildItem" },
-      { language: "shell-session", shell: "cmd", code: "dir /b" },
-      { language: "console", shell: "posix", code: "ls -la" },
+    expect(cmds.map(cmd => ({ language: cmd.language, shell: cmd.shell, source: cmd.source, code: cmd.code }))).toEqual([
+      { language: "console", shell: "powershell", source: "suggested", code: "Get-ChildItem" },
+      { language: "shell-session", shell: "cmd", source: "suggested", code: "dir /b" },
+      { language: "console", shell: "posix", source: "suggested", code: "ls -la" },
     ]);
+  });
+
+  it("extracts executed commands from command work rows with shell inference, exit codes, and same-turn safety", () => {
+    const messages = threadMessages([
+      {
+        kind: "turn",
+        threadId: "t1",
+        turnId: "turn-orphan",
+        createdAt: 500,
+        children: [
+          {
+            kind: "work",
+            workKind: "command",
+            threadId: "t1",
+            turnId: "turn-orphan",
+            createdAt: 501,
+            command: "rm -rf /should-not-bind",
+            status: "completed",
+            exitCode: 0,
+          },
+        ],
+      },
+      {
+        kind: "turn",
+        threadId: "t1",
+        turnId: "turn-1",
+        createdAt: 1000,
+        children: [
+          {
+            kind: "work",
+            workKind: "command",
+            threadId: "t1",
+            turnId: "turn-1",
+            createdAt: 1001,
+            command: "npm test",
+            status: "error",
+            exitCode: 1,
+            description: "Run Vitest suite",
+          },
+          {
+            kind: "work",
+            workKind: "command",
+            threadId: "t1",
+            turnId: "turn-1",
+            createdAt: 1002,
+            command: "Get-ChildItem -Recurse",
+            status: "completed",
+            exitCode: 0,
+          },
+          {
+            kind: "work",
+            workKind: "command",
+            threadId: "t1",
+            turnId: "turn-1",
+            createdAt: 1003,
+            command: "dir /b",
+            cwd: "C:\\workspace\\app",
+            status: "completed",
+            exitCode: 0,
+          },
+          {
+            kind: "conversation",
+            threadId: "t1",
+            turnId: "turn-1",
+            role: "assistant",
+            messageSeq: 10,
+            text: "Try:\n```bash\nnpm run build\n```",
+            createdAt: 1004,
+          },
+        ],
+      },
+    ], "t1");
+
+    expect(messages).toHaveLength(1);
+    const cmds = messageCommands(messages[0]!);
+    expect(cmds).toEqual([
+      expect.objectContaining({
+        seq: 10,
+        code: "npm run build",
+        language: "bash",
+        shell: "posix",
+        source: "suggested",
+        index: 0,
+      }),
+      expect.objectContaining({
+        seq: 10,
+        code: "npm test",
+        language: "bash",
+        shell: "posix",
+        source: "executed",
+        status: "error",
+        exitCode: 1,
+        description: "Run Vitest suite",
+        index: 1,
+      }),
+      expect.objectContaining({
+        seq: 10,
+        code: "Get-ChildItem -Recurse",
+        language: "powershell",
+        shell: "powershell",
+        source: "executed",
+        status: "completed",
+        exitCode: 0,
+        index: 2,
+      }),
+      expect.objectContaining({
+        seq: 10,
+        code: "dir /b",
+        language: "cmd",
+        shell: "cmd",
+        source: "executed",
+        status: "completed",
+        exitCode: 0,
+        index: 3,
+      }),
+    ]);
+  });
+
+  it("ignores executed command rows that were denied or are still waiting for approval", () => {
+    const messages = threadMessages([
+      {
+        kind: "work",
+        workKind: "command",
+        threadId: "t1",
+        turnId: "turn-approve",
+        createdAt: 1001,
+        command: "rm -rf /tmp/danger",
+        status: "error",
+        approvalStatus: "denied",
+        exitCode: null,
+      },
+      {
+        kind: "work",
+        workKind: "command",
+        threadId: "t1",
+        turnId: "turn-approve",
+        createdAt: 1002,
+        command: "sudo reboot",
+        status: "pending",
+        approvalStatus: "waiting_for_approval",
+        exitCode: null,
+      },
+      {
+        kind: "work",
+        workKind: "command",
+        threadId: "t1",
+        turnId: "turn-approve",
+        createdAt: 1003,
+        command: "npm test",
+        status: "completed",
+        approvalStatus: null,
+        exitCode: 0,
+      },
+      {
+        kind: "conversation",
+        threadId: "t1",
+        turnId: "turn-approve",
+        role: "assistant",
+        messageSeq: 1,
+        text: "Done.",
+        createdAt: 1004,
+      },
+    ], "t1");
+
+    expect(messages).toHaveLength(1);
+    const cmds = messageCommands(messages[0]!);
+    expect(cmds).toHaveLength(1);
+    expect(cmds[0]).toMatchObject({
+      code: "npm test",
+      source: "executed",
+      status: "completed",
+      exitCode: 0,
+    });
   });
 
   it("preserves multiline shell continuations when stripping prompts", () => {

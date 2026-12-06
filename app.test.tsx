@@ -7,6 +7,13 @@ import { experimental_makeActionContext, experimental_makePanelController } from
 import { loadPluginApp, renderSlot, type CapturedPluginApp } from "@get-bb/plugin-sdk/testing/app";
 import { clearAllMaterialsTargets, requestMaterialsTarget } from "./materials-target.js";
 import { materialsRpc, type MaterialsSnapshot } from "./rpc.js";
+import {
+  fileIconName,
+  formatFencedCommand,
+  formatMarkdownLink,
+  insertIntoComposer,
+  sanitizeSingleLinePaste,
+} from "./materials-ui.js";
 
 if (!Element.prototype.scrollIntoView) {
   Element.prototype.scrollIntoView = () => {};
@@ -362,6 +369,7 @@ describe("Thread Materials app v0.3.0", () => {
                 role: "assistant",
                 language: "console",
                 shell: "powershell",
+                source: "suggested",
                 index: 0,
                 code: "Get-ChildItem\nline2\nline3\nline4\nline5\nline6",
               },
@@ -371,6 +379,7 @@ describe("Thread Materials app v0.3.0", () => {
                 role: "assistant",
                 language: "bash",
                 shell: "posix",
+                source: "suggested",
                 index: 0,
                 code: "echo hello",
               },
@@ -600,7 +609,7 @@ describe("Thread Materials app v0.3.0", () => {
         { path: "chart.png", name: "chart.png" },
       ],
       links: [{ seq: 1, date: 1000, role: "assistant", url: "https://getbb.app", title: "BB", count: 1, seqs: [1] }],
-      commands: [{ seq: 1, date: 1000, role: "assistant", language: "bash", shell: "posix", index: 0, code: "ls" }],
+      commands: [{ seq: 1, date: 1000, role: "assistant", language: "bash", shell: "posix", source: "suggested", index: 0, code: "ls" }],
       historyTruncated: true,
       messageCount: 50,
       messageSeqs: [1],
@@ -717,5 +726,468 @@ describe("Thread Materials app v0.3.0", () => {
     } finally {
       document.removeEventListener("keydown", escapeSpy);
     }
+  });
+
+  it("registers Composer Quick-Picker (C1), sorts newest first, preserves cursor focus, handles errors/IME/Load earlier", async () => {
+    const app = await loadPluginApp(() => import("./app.js"));
+    expect(app.composerCustomizations).toHaveLength(1);
+    const custom = app.composerCustomizations[0]!;
+    expect(custom.id).toBe("materials-picker");
+    expect(custom.plusMenu?.[0]?.id).toBe("insert-material");
+    const popup = custom.experimental_popups?.[0];
+    expect(popup?.id).toBe("materials");
+    expect(app.composerCommands.some(cmd => cmd.id === "insert-material")).toBe(true);
+
+    const loadEarlierMock = vi.fn(async () => ({
+      loadedPages: 1,
+      messageCount: 3,
+      hasMore: false,
+      historyTruncated: false,
+    }));
+    let shrinkList = false;
+
+    const slot = renderSlot(
+      { component: popup!.component },
+      {},
+      {
+        context: { threadId: "thr_1", projectId: "proj_1" },
+        experimental_rpcContract: materialsRpc,
+        rpc: {
+          loadEarlier: loadEarlierMock,
+          listMaterials: () => shrinkList
+            ? makeSnapshot({
+                files: [
+                  { path: "a.md", name: "a.md" },
+                  { path: "b.md", name: "b.md" },
+                ],
+                messageCount: 1,
+                messageSeqs: [1],
+              })
+            : makeSnapshot({
+            files: [{ path: "reports/q4.md", name: "q4.md" }],
+            links: [
+              {
+                seq: 1,
+                date: 1000,
+                role: "assistant",
+                url: "https://older.example/page",
+                title: "Older Link",
+                count: 1,
+                seqs: [1],
+              },
+              {
+                seq: 3,
+                date: 3000,
+                role: "assistant",
+                url: "https://en.wikipedia.org/wiki/Bash_(Unix_shell)",
+                title: "[RFC] Bash",
+                count: 1,
+                seqs: [3],
+              },
+            ],
+            commands: [
+              {
+                seq: 2,
+                date: 2000,
+                role: "assistant",
+                language: "bash",
+                shell: "posix",
+                source: "suggested",
+                index: 0,
+                code: "echo old",
+              },
+              {
+                seq: 4,
+                date: 4000,
+                role: "assistant",
+                language: "bash",
+                shell: "posix",
+                source: "executed",
+                exitCode: 0,
+                status: "completed",
+                description: "Run tests",
+                index: 0,
+                code: "npm test",
+              },
+            ],
+            hasMore: true,
+            messageCount: 4,
+            messageSeqs: [1, 2, 3, 4],
+          }),
+        },
+      },
+    );
+
+    const searchInput = await slot.findByLabelText("Search thread materials");
+    await slot.findByText("q4.md");
+
+    // Options are out of Tab order (tabIndex=-1) and links/commands are sorted newest first!
+    const allOptions = slot.getAllByRole("option");
+    expect(allOptions.every(opt => opt.tabIndex === -1)).toBe(true);
+    const linkLabels = allOptions.map(opt => opt.textContent ?? "");
+    expect(linkLabels.findIndex(t => t.includes("[RFC] Bash")))
+      .toBeLessThan(linkLabels.findIndex(t => t.includes("Older Link")));
+    expect(linkLabels.findIndex(t => t.includes("npm test")))
+      .toBeLessThan(linkLabels.findIndex(t => t.includes("echo old")));
+
+    // IME composition Enter must not insert an item.
+    const composingEnter = new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true });
+    Object.defineProperty(composingEnter, "isComposing", { value: true });
+    searchInput.dispatchEvent(composingEnter);
+    expect(slot.inspection.composer.text).toBe("");
+
+    // Filter via search, Escape clears search first without losing items; second Escape closes cleanly.
+    fireEvent.change(searchInput, { target: { value: "q4" } });
+    expect(slot.queryByText("[RFC] Bash")).toBeNull();
+    fireEvent.keyDown(searchInput, { key: "Escape" });
+    await slot.findByText("[RFC] Bash");
+    fireEvent.keyDown(searchInput, { key: "Escape" });
+
+    // ArrowDown to newest link ([RFC] Bash, index 1), Enter inserts escaped Markdown link without calling composer.focus()!
+    fireEvent.keyDown(searchInput, { key: "ArrowDown" });
+    fireEvent.keyDown(searchInput, { key: "Enter" });
+    expect(slot.inspection.composer.text).toContain("[\\[RFC\\] Bash](<https://en.wikipedia.org/wiki/Bash_(Unix_shell)>) ");
+    expect(slot.inspection.composer.focusCount).toBe(0);
+
+    // Filter to Files category and click q4.md -> inserts native thread-storage mention pill!
+    fireEvent.click(slot.getByRole("tab", { name: /Files/i }));
+    fireEvent.click(slot.getByRole("option", { name: /q4\.md/i }));
+    expect(slot.inspection.composer.draft.mentions).toContainEqual(
+      expect.objectContaining({ kind: "path", path: "reports/q4.md", source: "thread-storage" }),
+    );
+    expect(slot.inspection.composer.focusCount).toBe(0);
+
+    // Filter to Commands category and click npm test -> inserted as its own paragraph (block: true)!
+    fireEvent.click(slot.getByRole("tab", { name: /Commands/i }));
+    fireEvent.click(slot.getByRole("option", { name: /npm test/i }));
+    expect(slot.inspection.composer.text).toContain("\n\n```bash\nnpm test\n```");
+
+    // Load earlier triggers RPC.
+    fireEvent.click(slot.getByRole("button", { name: "Load earlier" }));
+    await waitFor(() => expect(loadEarlierMock).toHaveBeenCalledWith({ threadId: "thr_1" }));
+
+    // Moving to item index 4 (on All tab) then shrinking the list to 2 items must not stall ArrowDown/ArrowUp!
+    fireEvent.click(slot.getByRole("tab", { name: /All/i }));
+    fireEvent.keyDown(searchInput, { key: "ArrowDown" });
+    fireEvent.keyDown(searchInput, { key: "ArrowDown" });
+    fireEvent.keyDown(searchInput, { key: "ArrowDown" });
+    fireEvent.keyDown(searchInput, { key: "ArrowDown" });
+    shrinkList = true;
+    await act(async () => {
+      await slot.behavior.experimental_invalidateRpc(["thread-materials:thr_1"]);
+    });
+    await slot.findByText("a.md");
+    // Clamped at last item (index 1 = b.md); ArrowDown wraps cleanly to index 0 (a.md)!
+    fireEvent.keyDown(searchInput, { key: "ArrowDown" });
+    expect(slot.getAllByRole("option")[0]?.getAttribute("aria-selected")).toBe("true");
+    cleanup();
+
+    // Partial/source errors (storageError/historyError) render alert + Retry instead of "No materials in this thread yet",
+    // and queued-message scope works cleanly.
+    const errSlot = renderSlot(
+      { component: popup!.component },
+      {},
+      {
+        context: { threadId: "thr_1", projectId: "proj_1" },
+        composer: {
+          scope: {
+            kind: "queued-message",
+            threadId: "thr_1",
+            queuedMessageId: "qm_1",
+            projectId: "proj_1",
+            environmentId: null,
+          },
+        },
+        experimental_rpcContract: materialsRpc,
+        rpc: {
+          listMaterials: () => makeSnapshot({ storageError: true, historyError: true }),
+        },
+      },
+    );
+    const alert = await errSlot.findByRole("alert");
+    expect(alert.textContent).toContain("Couldn't load thread storage or history");
+    expect(errSlot.getByRole("button", { name: "Retry" })).not.toBeNull();
+  });
+
+  it("validates sanitizeSingleLinePaste, Markdown escaping, fenced commands, and unified file icons", () => {
+    expect(sanitizeSingleLinePaste("  echo привет  \n")).toBe("  echo привет  ");
+    expect(sanitizeSingleLinePaste("   ")).toBeNull();
+    expect(sanitizeSingleLinePaste("")).toBeNull();
+    expect(sanitizeSingleLinePaste("a\nb")).toBeNull();
+    expect(sanitizeSingleLinePaste("a\rb")).toBeNull();
+    expect(sanitizeSingleLinePaste("echo\tfoo")).toBeNull();
+    expect(sanitizeSingleLinePaste("echo \x1b[31mred")).toBeNull();
+    expect(sanitizeSingleLinePaste("echo \u0085next")).toBeNull();
+    expect(sanitizeSingleLinePaste("echo \u009b31m")).toBeNull();
+    expect(sanitizeSingleLinePaste("line1\u2028line2")).toBeNull();
+    expect(sanitizeSingleLinePaste("line1\u2029line2")).toBeNull();
+
+    expect(formatMarkdownLink("C:\\", "https://example.com")).toBe("[C:\\\\](https://example.com) ");
+    expect(formatMarkdownLink("[RFC] Bash", "https://en.wikipedia.org/wiki/Bash_(Unix_shell)"))
+      .toBe("[\\[RFC\\] Bash](<https://en.wikipedia.org/wiki/Bash_(Unix_shell)>) ");
+    expect(formatMarkdownLink("https://example.com", "https://example.com")).toBe("https://example.com ");
+    expect(formatFencedCommand("bash", "echo ```hi```")).toBe("````bash\necho ```hi```\n````");
+
+    expect(fileIconName("java")).toBe("Code");
+    expect(fileIconName("docx")).toBe("FileText");
+    expect(fileIconName("png")).toBe("FileAttachment");
+
+    // insertIntoComposer catches both cursor and end failures (e.g. closed queued-message composer) without throwing.
+    const failingInsert = vi.fn(() => { throw new Error("This composer is no longer available."); });
+    const failingFocus = vi.fn();
+    expect(insertIntoComposer({ insert: failingInsert, focus: failingFocus } as never, ["hello"], { focus: true })).toBe(false);
+    expect(failingInsert).toHaveBeenCalledTimes(2);
+    expect(failingFocus).not.toHaveBeenCalled();
+  });
+
+  it("closes orphaned terminals when experimental_openTerminal returns false and handles terminal failures safely", async () => {
+    const app = await loadPluginApp(() => import("./app.js"));
+    const createTerminal = vi.fn(async () => ({ id: "term_orphan" }));
+    const closeTerminal = vi.fn(async () => ({}));
+    const sendInput = vi.fn(async () => ({ id: "term_orphan" }));
+    let openResult = false;
+
+    const snapshot = makeSnapshot({
+      commands: [{
+        seq: 1,
+        date: 1000,
+        role: "assistant",
+        language: "bash",
+        shell: "posix",
+        source: "executed",
+        exitCode: 0,
+        status: "completed",
+        index: 0,
+        code: "npm test",
+      }],
+      messageCount: 1,
+      messageSeqs: [1],
+    });
+
+    const slot = renderSlot(threadTabSlot(app), { threadId: "thr_1", environment: { id: "env_1" } }, {
+      experimental_rpcContract: materialsRpc,
+      rpc: { listMaterials: () => snapshot },
+      sdk: {
+        terminals: {
+          create: createTerminal as never,
+          close: closeTerminal as never,
+          input: sendInput as never,
+        },
+      },
+      openTerminal: () => openResult,
+    });
+
+    await slot.findByRole("tab", { name: /Commands/i });
+    fireEvent.click(slot.getByRole("tab", { name: /Commands/i }));
+    await slot.findByText("npm test");
+
+    const openDialog = async () => {
+      const menuBtn = slot.getByLabelText("Actions for bash command");
+      fireEvent.pointerDown(menuBtn, { button: 0, ctrlKey: false });
+      fireEvent.click(menuBtn);
+      const item = await waitFor(() => {
+        const found = Array.from(document.querySelectorAll<HTMLElement>('[role="menuitem"]'))
+          .find(el => el.textContent === "Open in terminal…");
+        if (!found) throw new Error("waiting for Open in terminal item");
+        return found;
+      });
+      fireEvent.click(item);
+      return waitFor(() => {
+        const el = document.querySelector<HTMLTextAreaElement>('textarea[aria-label="Command to run"]');
+        if (!el) throw new Error("waiting for dialog textarea");
+        return el;
+      });
+    };
+
+    const textarea = await openDialog();
+    const pasteBtn = () => Array.from(document.querySelectorAll<HTMLButtonElement>("button"))
+      .find(b => b.textContent === "Paste without Enter")!;
+
+    // Tab and whitespace-only strings disable Paste without Enter!
+    fireEvent.change(textarea, { target: { value: "echo\tfoo" } });
+    expect(pasteBtn().disabled).toBe(true);
+    fireEvent.change(textarea, { target: { value: "   " } });
+    expect(pasteBtn().disabled).toBe(true);
+
+    // openTerminal -> false: closes created shell via force close, never sends input, keeps dialog open!
+    fireEvent.change(textarea, { target: { value: "npm test" } });
+    expect(pasteBtn().disabled).toBe(false);
+    await act(async () => {
+      fireEvent.click(pasteBtn());
+    });
+    await waitFor(() => expect(closeTerminal).toHaveBeenCalledWith({ terminalId: "term_orphan", mode: "force" }));
+    expect(sendInput).not.toHaveBeenCalled();
+    expect(document.querySelector('textarea[aria-label="Command to run"]')).not.toBeNull();
+
+    // openTerminal -> true, but terminals.input throws -> shows error toast and closes dialog!
+    openResult = true;
+    sendInput.mockRejectedValueOnce(new Error("pty write failed"));
+    await act(async () => {
+      fireEvent.click(pasteBtn());
+    });
+    await waitFor(() => expect(document.querySelector('textarea[aria-label="Command to run"]')).toBeNull());
+    expect(slot.inspection.experimental_errorToasts.length).toBeGreaterThan(0);
+
+    // create throws -> shows error toast and keeps dialog open for retry!
+    const textarea2 = await openDialog();
+    expect(textarea2.value).toBe("npm test");
+    createTerminal.mockRejectedValueOnce(new Error("host offline"));
+    await act(async () => {
+      fireEvent.click(pasteBtn());
+    });
+    await waitFor(() => expect(createTerminal).toHaveBeenCalledTimes(3));
+    expect(document.querySelector('textarea[aria-label="Command to run"]')).not.toBeNull();
+  });
+
+  it("supports Commands 2.0 (Executed vs Suggested filter, exit badges, and safe terminal confirmation dialog)", async () => {
+    const app = await loadPluginApp(() => import("./app.js"));
+    const createTerminal = vi.fn(async () => ({ id: "term_99" }));
+    const sendInput = vi.fn(async () => ({ id: "term_99" }));
+    const openTerminal = vi.fn(() => true);
+
+    const snapshot = makeSnapshot({
+      commands: [
+        {
+          seq: 1,
+          date: 1000,
+          role: "assistant",
+          language: "bash",
+          shell: "posix",
+          source: "suggested",
+          index: 0,
+          code: "echo line1\necho line2",
+        },
+        {
+          seq: 2,
+          date: 2000,
+          role: "assistant",
+          language: "bash",
+          shell: "posix",
+          source: "executed",
+          exitCode: 1,
+          status: "error",
+          description: "Run Vitest suite",
+          index: 0,
+          code: "npm test -- --grep привет",
+        },
+      ],
+      messageCount: 2,
+      messageSeqs: [1, 2],
+    });
+
+    // Without environment: Open in terminal item is disabled.
+    const noEnvSlot = renderSlot(threadTabSlot(app), { threadId: "thr_1", environment: null }, {
+      experimental_rpcContract: materialsRpc,
+      rpc: { listMaterials: () => snapshot },
+    });
+    await noEnvSlot.findByRole("tab", { name: /Commands/i });
+    fireEvent.click(noEnvSlot.getByRole("tab", { name: /Commands/i }));
+    await noEnvSlot.findByText("Executed");
+    expect(noEnvSlot.getByText("exit 1")).not.toBeNull();
+    expect(noEnvSlot.getByText("Run Vitest suite")).not.toBeNull();
+    const noEnvMenuBtn = noEnvSlot.getAllByLabelText("Actions for bash command")[0]!;
+    fireEvent.pointerDown(noEnvMenuBtn, { button: 0, ctrlKey: false });
+    fireEvent.click(noEnvMenuBtn);
+    const disabledItem = await waitFor(() => {
+      const items = Array.from(document.querySelectorAll<HTMLElement>('[role="menuitem"]'));
+      const found = items.find(el => el.textContent?.includes("no environment"));
+      if (!found) throw new Error("waiting for disabled terminal menu item");
+      return found;
+    });
+    expect(disabledItem.getAttribute("aria-disabled")).toBe("true");
+    cleanup();
+
+    // With environment: filter Executed vs Suggested, verify multiline safety & Paste without Enter + Run now!
+    const slot = renderSlot(threadTabSlot(app), { threadId: "thr_1", environment: { id: "env_1" } }, {
+      experimental_rpcContract: materialsRpc,
+      rpc: { listMaterials: () => snapshot },
+      sdk: {
+        terminals: {
+          create: createTerminal as never,
+          input: sendInput as never,
+        },
+      },
+      openTerminal,
+    });
+    await slot.findByRole("tab", { name: /Commands/i });
+    fireEvent.click(slot.getByRole("tab", { name: /Commands/i }));
+    await slot.findByText("Executed");
+
+    // Filter to Executed only -> Suggested multiline command disappears!
+    fireEvent.click(slot.getByLabelText("Filter and sort"));
+    await pickSelectOption("Command source", "Executed");
+    await waitFor(() => expect(slot.queryByText(/echo line1/)).toBeNull());
+    expect(slot.getByText(/npm test -- --grep привет/)).not.toBeNull();
+    fireEvent.click(slot.getByLabelText("Filter and sort"));
+
+    // Open terminal dialog for single-line UTF-8 command -> Paste without Enter sends UTF-8 base64 without newline!
+    const menuBtn = slot.getByLabelText("Actions for bash command");
+    fireEvent.pointerDown(menuBtn, { button: 0, ctrlKey: false });
+    fireEvent.click(menuBtn);
+    const openTermItem = await waitFor(() => {
+      const items = Array.from(document.querySelectorAll<HTMLElement>('[role="menuitem"]'));
+      const found = items.find(el => el.textContent === "Open in terminal…");
+      if (!found) throw new Error("waiting for Open in terminal item");
+      return found;
+    });
+    fireEvent.click(openTermItem);
+    const textarea = await waitFor(() => {
+      const el = document.querySelector<HTMLTextAreaElement>('textarea[aria-label="Command to run"]');
+      if (!el) throw new Error("waiting for terminal dialog textarea");
+      return el;
+    });
+    expect(textarea.value).toBe("npm test -- --grep привет");
+
+    // Typing a newline disables "Paste without Enter" so lines cannot auto-execute!
+    fireEvent.change(textarea, { target: { value: "line1\nline2" } });
+    const pasteBtn = Array.from(document.querySelectorAll<HTMLButtonElement>("button"))
+      .find(b => b.textContent === "Paste without Enter")!;
+    expect(pasteBtn.disabled).toBe(true);
+
+    // Back to single-line UTF-8 command -> Paste without Enter creates shell, opens terminal, and sends UTF-8 base64!
+    fireEvent.change(textarea, { target: { value: "npm test -- --grep привет" } });
+    expect(pasteBtn.disabled).toBe(false);
+    await act(async () => {
+      fireEvent.click(pasteBtn);
+    });
+    await waitFor(() => expect(createTerminal).toHaveBeenCalledTimes(1));
+    expect(createTerminal).toHaveBeenCalledWith(expect.objectContaining({
+      scope: { kind: "thread", threadId: "thr_1" },
+      start: { mode: "shell" },
+    }));
+    expect(sendInput).toHaveBeenCalledWith({
+      terminalId: "term_99",
+      dataBase64: Buffer.from("npm test -- --grep привет", "utf8").toString("base64"),
+    });
+    expect(slot.inspection.navigateCalls).toContainEqual(
+      expect.objectContaining({ method: "experimental_openTerminal", options: { terminalId: "term_99" } }),
+    );
+
+    // Reopen dialog and test "Run now" with multiline script!
+    fireEvent.pointerDown(menuBtn, { button: 0, ctrlKey: false });
+    fireEvent.click(menuBtn);
+    const openTermAgain = await waitFor(() => {
+      const items = Array.from(document.querySelectorAll<HTMLElement>('[role="menuitem"]'));
+      const found = items.find(el => el.textContent === "Open in terminal…");
+      if (!found) throw new Error("waiting for Open in terminal item again");
+      return found;
+    });
+    fireEvent.click(openTermAgain);
+    const textarea2 = await waitFor(() => {
+      const el = document.querySelector<HTMLTextAreaElement>('textarea[aria-label="Command to run"]');
+      if (!el) throw new Error("waiting for second dialog");
+      return el;
+    });
+    fireEvent.change(textarea2, { target: { value: "npm run build\nnpm test" } });
+    const runBtn = Array.from(document.querySelectorAll<HTMLButtonElement>("button"))
+      .find(b => b.textContent === "Run now")!;
+    await act(async () => {
+      fireEvent.click(runBtn);
+    });
+    await waitFor(() => expect(createTerminal).toHaveBeenCalledTimes(2));
+    expect(createTerminal).toHaveBeenLastCalledWith(expect.objectContaining({
+      scope: { kind: "thread", threadId: "thr_1" },
+      start: { mode: "command", command: "npm run build\nnpm test" },
+    }));
   });
 });

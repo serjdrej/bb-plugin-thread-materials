@@ -19,6 +19,7 @@ const MaterialsContextBanner = experimental_lazy(() =>
 const MaterialsInfoSection = experimental_lazy(() =>
   import("./MaterialsContextRow.js").then(module => ({ default: module.MaterialsInfoSection })),
 );
+const MaterialsComposerPopup = experimental_lazy(() => import("./MaterialsComposerPopup.js"));
 
 const emptySeqs: ReadonlySet<number> = new Set();
 
@@ -93,6 +94,35 @@ export default definePluginApp(app => {
           }
         },
       };
+    },
+  });
+
+  app.composer.customize({
+    id: "materials-picker",
+    scopes: ["thread", "queued-message"],
+    plusMenu: [{
+      id: "insert-material",
+      label: "Insert thread material",
+      description: "Insert a file mention, link, or command from this thread",
+      icon: "FolderOpen",
+      run: ({ composer }) => {
+        composer.experimental_openPopup("materials");
+      },
+    }],
+    experimental_popups: [{
+      id: "materials",
+      label: "Insert thread material",
+      component: MaterialsComposerPopup,
+    }],
+  });
+
+  app.composer.experimental_registerCommand({
+    id: "insert-material",
+    title: "Thread Materials: Insert into prompt",
+    scopes: ["thread", "queued-message"],
+    defaultShortcut: { key: "m", mod: true, alt: true },
+    run: ({ composer }) => {
+      composer.experimental_openPopup("materials");
     },
   });
 

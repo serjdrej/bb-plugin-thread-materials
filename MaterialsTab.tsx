@@ -3,6 +3,7 @@ import {
   type ComponentType, type KeyboardEvent, type MouseEvent, type ReactElement, type ReactNode,
 } from "react";
 import * as ContextMenu from "@radix-ui/react-context-menu";
+import * as Dialog from "@radix-ui/react-dialog";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import * as Popover from "@radix-ui/react-popover";
 import * as Select from "@radix-ui/react-select";
@@ -27,16 +28,21 @@ import {
   useRpc,
   useSdk,
   type ExperimentalLiveFileTarget,
+  type ExperimentalThreadEnvironment,
   type ExperimentalThreadTabProps,
 } from "@get-bb/plugin-sdk/app";
 import {
   consumeMaterialsTarget, pruneMaterialsOpenedFiles, recordMaterialsOpenedFile,
   useMaterialsOpenedFiles, useMaterialsTarget, type MaterialsView,
 } from "./materials-target.js";
+import {
+  encodeUtf8Base64, fileIconKind, fileIconName, formatFencedCommand, formatMarkdownLink,
+  insertIntoComposer, linkHost, makeThreadStorageFileMention, sanitizeSingleLinePaste,
+} from "./materials-ui.js";
 import { extension, imageFormats, isWindowsRoot, storageImageUrl } from "./paths.js";
 import {
   materialsRpc,
-  type CommandShell, type RpcAttachmentImage, type RpcFileOrigin, type RpcMessageOrigin,
+  type CommandShell, type CommandSource, type RpcAttachmentImage, type RpcFileOrigin, type RpcMessageOrigin,
   type RpcThreadCommand, type RpcThreadLink,
 } from "./rpc.js";
 
@@ -44,13 +50,14 @@ const tabs = [
   { id: "files", label: "Files", empty: "No files in thread storage yet" },
   { id: "images", label: "Images", empty: "No images yet" },
   { id: "links", label: "Links", empty: "No links in the indexed messages" },
-  { id: "commands", label: "Commands", empty: "No commands in the indexed agent replies" },
+  { id: "commands", label: "Commands", empty: "No commands in the indexed messages" },
 ] as const;
 type View = MaterialsView;
 type Sort = "name" | "newest" | "oldest" | "largest";
 type ImageSourceFilter = "all" | "storage" | "attachment";
 type RoleFilter = "all" | "user" | "assistant";
 type ShellFilter = "all" | CommandShell;
+type CommandSourceFilter = "all" | CommandSource;
 
 const validSorts = new Set<Sort>(["name", "newest", "oldest", "largest"]);
 const defaultSorts: Record<View, Sort> = { files: "name", images: "newest", links: "newest", commands: "newest" };
@@ -91,16 +98,6 @@ const dateLabel = new Intl.DateTimeFormat(undefined, { day: "numeric", month: "s
 const wholeBytes = new Intl.NumberFormat(undefined, { maximumFractionDigits: 0 });
 const fractionalBytes = new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 });
 
-const codeFormats = new Set([
-  "bash", "bat", "c", "cc", "cjs", "cmd", "cpp", "cs", "css", "dockerfile", "env", "fish", "go", "gql",
-  "graphql", "h", "hpp", "htm", "html", "ini", "java", "js", "json", "jsonl", "jsx", "kt", "less",
-  "makefile", "mjs", "php", "ps1", "pwsh", "py", "rb", "rs", "scss", "sh", "sql", "swift", "toml",
-  "ts", "tsx", "xml", "yaml", "yml", "zsh",
-]);
-const archiveFormats = new Set(["7z", "bz2", "gz", "rar", "tar", "tgz", "xz", "zip"]);
-const diffFormats = new Set(["diff", "patch"]);
-const textFormats = new Set(["csv", "doc", "docx", "log", "md", "mdx", "pdf", "rtf", "tsv", "txt"]);
-
 function compareExtensions(a: string, b: string): number {
   return names.compare(a, b) || (a < b ? -1 : a > b ? 1 : 0);
 }
@@ -113,14 +110,6 @@ function decodeFormatValue(value: string): string | null {
   if (!value || value === ALL_VALUE) return null;
   if (value === NO_EXTENSION_VALUE) return "";
   return value.startsWith("ext:") ? value.slice(4) : null;
-}
-
-function linkHost(url: string): string {
-  try {
-    return new URL(url).hostname.replace(/^www\./iu, "");
-  } catch {
-    return "";
-  }
 }
 
 function commandFileExt(language: string, shell: CommandShell): string {
@@ -176,6 +165,177 @@ function isUnmodifiedPrimaryClick(event: MouseEvent): boolean {
   return event.button === 0 && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey;
 }
 
+function TerminalConfirmDialog({ command, threadId, environment, onClose }: {
+  command: RpcThreadCommand | null;
+  threadId: string;
+  environment: ExperimentalThreadEnvironment | null;
+  onClose: () => void;
+}) {
+  const pluginId = experimental_usePluginId();
+  const sdk = useSdk();
+  const navigate = useBbNavigate();
+  const [draft, setDraft] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (command) setDraft(command.code);
+  }, [command]);
+
+  const trimmed = draft.trim();
+  const singleLinePaste = useMemo(() => sanitizeSingleLinePaste(draft), [draft]);
+  const lineCount = draft.split("\n").length;
+  const terminalTitle = command?.description?.slice(0, 48) || `Materials (${command?.language ?? "shell"})`;
+
+  async function launch(mode: "paste" | "run") {
+    if (!environment || submitting) return;
+    if (mode === "paste" && !singleLinePaste) return;
+    if (mode === "run" && !trimmed) return;
+    setSubmitting(true);
+    let sessionId: string | null = null;
+    const forceCloseSession = (id: string) => {
+      void sdk.terminals.close({ terminalId: id, mode: "force" }).catch(() => {});
+    };
+    try {
+      const session = await sdk.terminals.create({
+        scope: { kind: "thread", threadId },
+        cols: 120,
+        rows: 32,
+        title: terminalTitle,
+        start: mode === "run" ? { mode: "command", command: trimmed } : { mode: "shell" },
+      });
+      sessionId = session.id;
+
+      if (!mountedRef.current) {
+        if (mode === "paste") forceCloseSession(sessionId);
+        return;
+      }
+
+      let opened = false;
+      try {
+        opened = await navigate.experimental_openTerminal({ terminalId: sessionId });
+      } catch (error) {
+        if (mode === "paste") forceCloseSession(sessionId);
+        experimental_showErrorToast({
+          error,
+          fallbackMessage: mode === "run"
+            ? "Command started, but couldn't open terminal panel"
+            : "Couldn't open terminal panel",
+        });
+        if (mode === "run" && mountedRef.current) onClose();
+        return;
+      }
+
+      if (!mountedRef.current) {
+        if (mode === "paste") forceCloseSession(sessionId);
+        return;
+      }
+
+      if (!opened) {
+        if (mode === "paste") {
+          forceCloseSession(sessionId);
+          toast.error("Couldn't open terminal panel");
+        } else {
+          toast.error("Command started, but couldn't open terminal panel");
+          onClose();
+        }
+        return;
+      }
+
+      if (mode === "paste" && singleLinePaste) {
+        try {
+          await sdk.terminals.input({
+            terminalId: sessionId,
+            dataBase64: encodeUtf8Base64(singleLinePaste),
+          });
+        } catch (error) {
+          experimental_showErrorToast({
+            error,
+            fallbackMessage: "Terminal opened, but pasting the command failed",
+          });
+          if (mountedRef.current) onClose();
+          return;
+        }
+      }
+
+      if (mountedRef.current) onClose();
+    } catch (error) {
+      if (sessionId && mode === "paste") forceCloseSession(sessionId);
+      experimental_showErrorToast({
+        error,
+        fallbackMessage: mode === "run" ? "Couldn't run command in terminal" : "Couldn't open terminal",
+      });
+    } finally {
+      if (mountedRef.current) setSubmitting(false);
+    }
+  }
+
+  return <Dialog.Root open={command !== null} onOpenChange={open => { if (!open && !submitting) onClose(); }}>
+    <Dialog.Portal>
+      <Dialog.Overlay
+        className="tm-dialog-overlay"
+        data-bb-portaled-overlay=""
+        data-bb-plugin-root=""
+        data-bb-plugin={pluginId}
+      />
+      <Dialog.Content
+        className="tm-dialog"
+        data-bb-portaled-overlay=""
+        data-bb-plugin-root=""
+        data-bb-plugin={pluginId}
+      >
+        <Dialog.Title className="tm-dialog-title">Open command in terminal</Dialog.Title>
+        <Dialog.Description className="tm-dialog-desc">
+          Review before running. Commands run inside this thread&apos;s environment with your host permissions.
+        </Dialog.Description>
+        <textarea
+          className="tm-dialog-code"
+          aria-label="Command to run"
+          spellCheck={false}
+          rows={Math.min(Math.max(lineCount, 3), 10)}
+          value={draft}
+          disabled={submitting}
+          onChange={event => setDraft(event.target.value)}
+        />
+        {!singleLinePaste && trimmed && (
+          <p className="tm-dialog-note">
+            Multiline or control-character commands cannot be pasted without executing lines — use Run now or edit to a single line.
+          </p>
+        )}
+        <div className="tm-dialog-actions">
+          <button type="button" className="tm-action" disabled={submitting} onClick={onClose}>
+            Cancel
+          </button>
+          <button
+            type="button"
+            className="tm-action"
+            disabled={submitting || !singleLinePaste || !environment}
+            title={singleLinePaste ? "Open a shell and paste without pressing Enter" : "Single-line commands only"}
+            onClick={() => void launch("paste")}
+          >
+            Paste without Enter
+          </button>
+          <button
+            type="button"
+            className="tm-action tm-action-primary"
+            disabled={submitting || !trimmed || !environment}
+            onClick={() => void launch("run")}
+          >
+            {submitting ? "Opening…" : "Run now"}
+          </button>
+        </div>
+      </Dialog.Content>
+    </Dialog.Portal>
+  </Dialog.Root>;
+}
+
 function ImageGlyph() {
   return <svg className="tm-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75"
     strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
@@ -186,12 +346,8 @@ function ImageGlyph() {
 }
 
 function FileTypeIcon({ ext }: { ext: string }) {
-  if (imageFormats.has(ext)) return <ImageGlyph />;
-  if (codeFormats.has(ext)) return <Icon name="Code" />;
-  if (diffFormats.has(ext)) return <Icon name="FileDiff" />;
-  if (archiveFormats.has(ext)) return <Icon name="Archive" />;
-  if (textFormats.has(ext)) return <Icon name="FileText" />;
-  return <Icon name="File" />;
+  if (fileIconKind(ext) === "image") return <ImageGlyph />;
+  return <Icon name={fileIconName(ext)} />;
 }
 
 function NativeSelect({ label, value, options, onValueChange, title }: {
@@ -247,22 +403,18 @@ function GoToMessageMenuItem({ menu, threadId, seq }: {
   </Item>;
 }
 
-function InsertTextInChatItem({ Item, threadId, text, label = "Insert in chat" }: {
+function InsertTextInChatItem({ Item, threadId, text, block, label = "Insert in chat" }: {
   Item: ComponentType<MenuItemProps>;
   threadId: string;
   text: string;
+  block?: boolean;
   label?: string;
 }) {
   const composers = useComposers();
   const composer = composers.find(item => item.scope.kind === "thread" && item.scope.threadId === threadId);
   if (!composer) return null;
   return <Item onSelect={() => {
-    try {
-      composer.insert([text], { at: "cursor" });
-    } catch {
-      composer.insert([text], { at: "end" });
-    }
-    composer.focus();
+    insertIntoComposer(composer, [text], { block, focus: true });
   }}>{label}</Item>;
 }
 
@@ -289,16 +441,7 @@ function MentionInChatItem({ Item, threadId, file }: {
   const composer = composers.find(item => item.scope.kind === "thread" && item.scope.threadId === threadId);
   if (!composer) return null;
   return <Item onSelect={() => {
-    const parts = [
-      { from: 0, to: 0, kind: "path" as const, path: file.path, source: "thread-storage" as const, entryKind: "file" as const, label: file.name },
-      " ",
-    ];
-    try {
-      composer.insert(parts, { at: "cursor" });
-    } catch {
-      composer.insert(parts, { at: "end" });
-    }
-    composer.focus();
+    insertIntoComposer(composer, [makeThreadStorageFileMention(file), " "], { focus: true });
   }}>Mention in chat</Item>;
 }
 
@@ -434,8 +577,7 @@ function LinkActionItems({ menu, link, threadId }: {
   threadId: string;
 }) {
   const { Item, Separator, close } = menu;
-  const showUrl = link.title !== link.url;
-  const insertText = showUrl ? `[${link.title}](${link.url}) ` : `${link.url} `;
+  const insertText = formatMarkdownLink(link.title, link.url);
   return <>
     <Item asChild>
       <UrlLink className="tm-menu-link" href={link.url} onClick={() => close()}>Open link</UrlLink>
@@ -474,7 +616,11 @@ function LinkCard({ link, threadId }: { link: RpcThreadLink; threadId: string })
   </ItemContextMenu>;
 }
 
-function CommandCard({ command, threadId }: { command: RpcThreadCommand; threadId: string }) {
+function CommandCard({ command, threadId, onOpenTerminal }: {
+  command: RpcThreadCommand;
+  threadId: string;
+  onOpenTerminal?: (command: RpcThreadCommand) => void;
+}) {
   const [copied, setCopied] = useState(false);
   const [highlighted, setHighlighted] = useState(false);
   const mountedRef = useRef(true);
@@ -504,24 +650,51 @@ function CommandCard({ command, threadId }: { command: RpcThreadCommand; threadI
     }, 1500);
   }
 
-  const fenceInsert = "```" + command.language + "\n" + command.code + "\n```\n";
+  const fenceInsert = formatFencedCommand(command.language, command.code);
   const renderItems = (menu: MenuPrimitives) => {
-    const { Item, Separator } = menu;
+    const { Item, Separator, close } = menu;
     return <>
       <Item onSelect={() => void copy()}>Copy command</Item>
       <Item onSelect={() => setHighlighted(prev => !prev)}>
         {highlighted ? "Compact view" : "Syntax highlight"}
       </Item>
-      <InsertTextInChatItem Item={Item} threadId={threadId} text={fenceInsert} />
+      <Item
+        disabled={!onOpenTerminal}
+        onSelect={() => {
+          close();
+          if (onOpenTerminal) {
+            setTimeout(() => {
+              if (mountedRef.current) onOpenTerminal(command);
+            }, 0);
+          }
+        }}
+      >
+        {onOpenTerminal ? "Open in terminal…" : "Open in terminal (no environment)"}
+      </Item>
+      <InsertTextInChatItem Item={Item} threadId={threadId} text={fenceInsert} block />
       <Separator className="tm-menu-sep" />
       <GoToMessageMenuItem menu={menu} threadId={threadId} seq={command.seq} />
     </>;
   };
 
+  const exitBadge = command.source !== "executed"
+    ? null
+    : command.status === "error" || (typeof command.exitCode === "number" && command.exitCode !== 0)
+      ? { label: typeof command.exitCode === "number" ? `exit ${command.exitCode}` : "failed", cls: "tm-cmd-pill tm-cmd-pill-err" }
+      : command.status === "interrupted"
+        ? { label: "interrupted", cls: "tm-cmd-pill tm-cmd-pill-warn" }
+        : command.status === "pending"
+          ? { label: "running", cls: "tm-cmd-pill" }
+          : typeof command.exitCode === "number" && command.exitCode === 0
+            ? { label: "exit 0", cls: "tm-cmd-pill tm-cmd-pill-ok" }
+            : null;
+
   return <ItemContextMenu renderItems={renderItems}>
     <article className="tm-command">
       <div className="tm-byline">
         <span className="tm-subtle">{command.language} · {dateLabel.format(command.date)}</span>
+        {command.source === "executed" && <span className="tm-cmd-pill">Executed</span>}
+        {exitBadge && <span className={exitBadge.cls}>{exitBadge.label}</span>}
         <div className="tm-command-actions">
           {(isLong || highlighted) && <button
             type="button"
@@ -540,6 +713,9 @@ function CommandCard({ command, threadId }: { command: RpcThreadCommand; threadI
           <ItemActionsButton label={`Actions for ${command.language} command`} renderItems={renderItems} />
         </div>
       </div>
+      {command.description && command.description !== command.code && (
+        <div className="tm-cmd-desc tm-subtle tm-truncate" title={command.description}>{command.description}</div>
+      )}
       {highlighted
         ? <div className="tm-source-wrap">
             <SourceCode
@@ -596,7 +772,7 @@ function isInteractiveOverlayOrCode(target: EventTarget | null): boolean {
   ));
 }
 
-function Materials({ threadId }: { threadId: string }) {
+function Materials({ threadId, environment }: { threadId: string; environment: ExperimentalThreadEnvironment | null }) {
   const rpc = useRpc<typeof materialsRpc>();
   const sdk = useSdk();
   const navigate = useBbNavigate();
@@ -620,7 +796,9 @@ function Materials({ threadId }: { threadId: string }) {
   const [imageSource, setImageSource] = useState<ImageSourceFilter>("all");
   const [linkRole, setLinkRole] = useState<RoleFilter>("all");
   const [linkDomain, setLinkDomain] = useState(ALL_VALUE);
+  const [commandSource, setCommandSource] = useState<CommandSourceFilter>("all");
   const [shellFilter, setShellFilter] = useState<ShellFilter>("all");
+  const [terminalCommand, setTerminalCommand] = useState<RpcThreadCommand | null>(null);
   const [messageSeqFilter, setMessageSeqFilter] = useState<number | null>(null);
   const [lightboxPath, setLightboxPath] = useState<string | null>(null);
   const [loadingOlder, setLoadingOlder] = useState(false);
@@ -903,11 +1081,12 @@ function Materials({ threadId }: { threadId: string }) {
     ),
     [scopedLinks, linkRole, activeDomain],
   );
-  const commandsByShell = useMemo(
-    () => shellFilter === "all"
-      ? scopedCommands
-      : scopedCommands.filter(command => command.shell === shellFilter),
-    [scopedCommands, shellFilter],
+  const commandsByFacets = useMemo(
+    () => scopedCommands.filter(command =>
+      (commandSource === "all" || command.source === commandSource) &&
+      (shellFilter === "all" || command.shell === shellFilter),
+    ),
+    [scopedCommands, commandSource, shellFilter],
   );
 
   const filteredFiles = useMemo(() => {
@@ -989,15 +1168,15 @@ function Materials({ threadId }: { threadId: string }) {
     const q = queries.commands.trim();
     const matched = q
       ? [...experimental_searchPickerOptions({
-          options: commandsByShell,
+          options: commandsByFacets,
           query: q,
           getLabel: command => command.code,
-          getAliases: command => [command.language, command.shell],
+          getAliases: command => [command.language, command.shell, command.source, command.description ?? ""],
         })]
-      : [...commandsByShell];
+      : [...commandsByFacets];
     matched.sort((a, b) => (sorts.commands === "oldest" ? a.seq - b.seq : b.seq - a.seq) || a.index - b.index);
     return matched;
-  }, [commandsByShell, queries.commands, sorts.commands]);
+  }, [commandsByFacets, queries.commands, sorts.commands]);
 
   const activeCount = { files: filteredFiles.length, images: filteredImages.length, links: filteredLinks.length, commands: filteredCommands.length }[view];
   const counts = { files: scopedFiles.length, images: scopedImages.length, links: scopedLinks.length, commands: scopedCommands.length };
@@ -1036,15 +1215,15 @@ function Materials({ threadId }: { threadId: string }) {
     }
     if (view !== "commands") {
       const count = experimental_searchPickerOptions({
-        options: commandsByShell,
+        options: commandsByFacets,
         query: currentQuery,
         getLabel: c => c.code,
-        getAliases: c => [c.language, c.shell],
+        getAliases: c => [c.language, c.shell, c.source, c.description ?? ""],
       }).length;
       if (count > 0) results.push({ view: "commands", label: "Commands", count });
     }
     return results;
-  }, [currentQuery, activeCount, view, filesByFormat, imagesBySource, linksByFacets, commandsByShell]);
+  }, [currentQuery, activeCount, view, filesByFormat, imagesBySource, linksByFacets, commandsByFacets]);
 
   const lightboxIndex = lightboxPath !== null ? filteredImages.findIndex(image => image.path === lightboxPath) : -1;
   const activeLightbox = lightboxIndex >= 0 ? filteredImages[lightboxIndex] : null;
@@ -1072,6 +1251,7 @@ function Materials({ threadId }: { threadId: string }) {
     (view === "images" && imageSource !== "all" ? 1 : 0) +
     (view === "links" && linkRole !== "all" ? 1 : 0) +
     (view === "links" && activeDomain !== ALL_VALUE ? 1 : 0) +
+    (view === "commands" && commandSource !== "all" ? 1 : 0) +
     (view === "commands" && shellFilter !== "all" ? 1 : 0)
   );
   const hasNonDefaultSort = sort !== defaultSorts[view] || (view === "files" && !groupByFormat);
@@ -1087,7 +1267,10 @@ function Materials({ threadId }: { threadId: string }) {
       setLinkRole("all");
       setLinkDomain(ALL_VALUE);
     }
-    if (view === "commands") setShellFilter("all");
+    if (view === "commands") {
+      setCommandSource("all");
+      setShellFilter("all");
+    }
   }
 
   async function loadEarlierMessages() {
@@ -1381,20 +1564,35 @@ function Materials({ threadId }: { threadId: string }) {
                 </div>}
               </>}
 
-              {view === "commands" && <div className="tm-popover-field">
-                <span className="tm-popover-label">Shell</span>
-                <NativeSelect
-                  label="Shell"
-                  value={shellFilter}
-                  options={[
-                    { value: "all", label: "All shells" },
-                    { value: "posix", label: "Bash / POSIX" },
-                    { value: "powershell", label: "PowerShell" },
-                    { value: "cmd", label: "cmd / Batch" },
-                  ]}
-                  onValueChange={next => setShellFilter(next as ShellFilter)}
-                />
-              </div>}
+              {view === "commands" && <>
+                <div className="tm-popover-field">
+                  <span className="tm-popover-label">Source</span>
+                  <NativeSelect
+                    label="Command source"
+                    value={commandSource}
+                    options={[
+                      { value: "all", label: "All commands" },
+                      { value: "suggested", label: "Suggested" },
+                      { value: "executed", label: "Executed" },
+                    ]}
+                    onValueChange={next => setCommandSource(next as CommandSourceFilter)}
+                  />
+                </div>
+                <div className="tm-popover-field">
+                  <span className="tm-popover-label">Shell</span>
+                  <NativeSelect
+                    label="Shell"
+                    value={shellFilter}
+                    options={[
+                      { value: "all", label: "All shells" },
+                      { value: "posix", label: "Bash / POSIX" },
+                      { value: "powershell", label: "PowerShell" },
+                      { value: "cmd", label: "cmd / Batch" },
+                    ]}
+                    onValueChange={next => setShellFilter(next as ShellFilter)}
+                  />
+                </div>
+              </>}
             </Popover.Content>
           </Popover.Portal>
         </Popover.Root>
@@ -1547,7 +1745,12 @@ function Materials({ threadId }: { threadId: string }) {
       {view === "links" && filteredLinks.map(link => <LinkCard key={link.url} link={link} threadId={threadId} />)}
 
       {view === "commands" && filteredCommands.map(command =>
-        <CommandCard key={command.seq + ":" + command.index} command={command} threadId={threadId} />)}
+        <CommandCard
+          key={command.seq + ":" + command.index}
+          command={command}
+          threadId={threadId}
+          onOpenTerminal={environment ? setTerminalCommand : undefined}
+        />)}
     </div>
 
     {showFooter &&
@@ -1596,9 +1799,16 @@ function Materials({ threadId }: { threadId: string }) {
       }}
       onClose={() => setLightboxPath(null)}
     />}
+
+    <TerminalConfirmDialog
+      command={terminalCommand}
+      threadId={threadId}
+      environment={environment}
+      onClose={() => setTerminalCommand(null)}
+    />
   </div>;
 }
 
-export default function MaterialsTab({ threadId }: ExperimentalThreadTabProps) {
-  return <Materials key={threadId} threadId={threadId} />;
+export default function MaterialsTab({ threadId, environment }: ExperimentalThreadTabProps) {
+  return <Materials key={threadId} threadId={threadId} environment={environment} />;
 }

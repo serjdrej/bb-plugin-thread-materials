@@ -35,11 +35,17 @@ const threadLinkSchema = messageOriginSchema.extend({
 });
 
 const shellSchema = z.enum(["posix", "powershell", "cmd"]);
+const commandSourceSchema = z.enum(["suggested", "executed"]);
+const commandStatusSchema = z.enum(["completed", "error", "interrupted", "pending"]);
 
 const threadCommandSchema = messageOriginSchema.extend({
   code: z.string(),
   language: z.string(),
   shell: shellSchema,
+  source: commandSourceSchema,
+  exitCode: z.number().int().nullable().optional(),
+  status: commandStatusSchema.optional(),
+  description: z.string().nullable().optional(),
   index: z.number().int().nonnegative(),
 });
 
@@ -67,6 +73,8 @@ export type RpcAttachmentImage = z.infer<typeof attachmentImageSchema>;
 export type RpcThreadLink = z.infer<typeof threadLinkSchema>;
 export type RpcThreadCommand = z.infer<typeof threadCommandSchema>;
 export type CommandShell = z.infer<typeof shellSchema>;
+export type CommandSource = z.infer<typeof commandSourceSchema>;
+export type CommandStatus = z.infer<typeof commandStatusSchema>;
 
 export const materialsRpc = defineRpcContract({
   listMaterials: {
