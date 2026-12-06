@@ -594,7 +594,7 @@
 .tm-picker {
   display: flex;
   flex-direction: column;
-  width: min(420px, 100%);
+  width: 100%;
   max-height: min(380px, 65vh);
   color: var(--popover-foreground, var(--foreground));
   font-size: 13px;
